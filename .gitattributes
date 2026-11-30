@@ -1,0 +1,28 @@
+# 统一换行符，避免 CRLF 污染（Windows 开发 + Linux CI 的典型坑）
+# 文本文件统一以 LF 提交，避免在 Linux 上构建/解析时出现 "\r" 残留
+* text=auto eol=lf
+
+# Windows 专用脚本保留 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制文件不做换行转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.jar binary
+*.zip binary
+*.gz binary
+
+# Maven / Gradle / IDEA 配置
+*.xml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.properties text eol=lf
+*.java text eol=lf
+*.md text eol=lf
+*.sql text eol=lf
+*.sh text eol=lf
