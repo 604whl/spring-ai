@@ -1,3 +1,83 @@
+# Spring AI AgentX（Practice · 二次开发实践仓库）
+
+> ⚠️ **本仓库是 [`bigchuidw3/spring-ai-agentx`](https://github.com/bigchuidw3/spring-ai-agentx) 的二次开发实践仓库**，
+> 基于 Apache-2.0 协议二次开发，**并非独立原创框架**。
+> 仓库保留了上游完整源码与文档（见下方「上游原文档」），个人改动以独立 commit 呈现，便于向上游提 PR。
+>
+> **个人贡献摘要**：为核心模块建立 **9 个单元测试类 / 122 个用例**的测试基线（上游零测试），
+> 并实现 **3 项功能增强**：工具执行超时保护、压缩策略链可观测性、压缩失败终态埋点。
+> 详见 [二次开发计划书](docs/二次开发计划书.md) 与 [开发日志](docs/development-log.md)。
+
+| 项 | 值 |
+|---|---|
+| 上游版本 | v1.0.1-M2 → v1.0.2 |
+| 起始 commit | `daaf78f`（上游基线快照） |
+| 工具链 | JDK 21.0.10 LTS / Maven 3.9.14 / Spring AI 1.1.0 / Spring Boot 3.5.x |
+| 测试规模 | 10 个测试类 / **136 个用例全绿** |
+
+### 个人改动清单
+
+| Commit | 类型 | 内容 |
+|---|---|---|
+| `663a80f` | test | 阶段一测试基线：9 个测试类 / 122 用例，覆盖压缩策略链、6 层压缩策略、工具参数白名单、结果卸载、链尾闭合、HITL 审批、暂停恢复状态机 |
+| `6df34a8` | feat | **T2.3 工具执行超时保护**：可配置超时 + 超时占位 `ToolResponse` + `AtomicIntegerArray` CAS 结算门禁 + `AtomicBoolean` 防双重 finalize |
+| `1aee387` | feat | **T2.1 / T2.2 压缩可观测性**：新增 `CompactionDecision` / `CompactionResult`，产出策略链判定明细与终态，全部失败升级为 `log.error` 并接入 `traceCompactionSkipped`（`COMPACT` span，`success=0`） |
+
+### 两个技术故事
+
+**① 并行工具执行缺少超时保护 → Agent 静默挂起**
+
+上游 `executeToolCallsAsync` 用 `Schedulers.boundedElastic()` 并行执行工具，**无超时机制**。
+单个工具卡死（网络挂起 / 死锁）会导致 `completedCount` 永不达标 → 消息链不闭合 →
+会话状态不落库 → **Agent 循环永久阻塞，且监控上看不到任何 error span**（因为根本没发生 error）。
+
+改动：引入可配置超时，超时后写入占位 `ToolResponse` 并标记失败，
+用 `AtomicIntegerArray` 做「每工具一个结算位」的 CAS 门禁解决「超时结算 vs 工具真实返回」的竞态，
+用 `AtomicBoolean` 保证 finalize 只发生一次。
+配置链路：`ReactAgent.builder().toolExecutionTimeoutMillis(30_000)`。
+验证：9 个专用用例（含阻塞工具、竞态、多工具部分超时）。
+
+**② 压缩失败不可观测 → 上下文静默膨胀**
+
+上游 `ContextCompactor.compact()` 返回 `void`，调用方拿不到任何压缩结果；
+策略链**全部失败**时上下文会静默膨胀直到撑爆 Token 预算，而线上只有一行 `log.warn`。
+
+改动：引入 `CompactionDecision`（单策略判定：SKIPPED / TRIGGERED / FAILED）与
+`CompactionResult`（整次压缩终态 + 门禁原因 + 前后 token/消息数对比），
+通过 `Consumer` 回调输出（**保留原方法签名，向后兼容**）；
+全部失败时升级为 `log.error` 并接入 `TraceManager.traceCompactionSkipped`。
+效果：「为什么上下文没被压缩」从**不可回答**变成**一条 SQL 就能查出来**。
+验证：14 个专用用例。
+
+### 本地运行
+
+```powershell
+cd spring-ai-agentx-practice
+
+# 全量编译（离线）
+mvn -o -DskipTests clean compile
+
+# 全量测试（core / rag / samples 三个模块）
+mvn -o test
+
+# 只跑 core 模块
+mvn -o test -pl spring-ai-agentx-core
+
+# 单独跑一个测试类
+mvn -o test -pl spring-ai-agentx-core -Dtest=CompactionObservabilityTest
+```
+
+> **网络提示**：本机全局配置了 `http.proxy = 127.0.0.1:7897` 但代理未运行，
+> git 访问 GitHub 会失败。执行 `. .\scripts\git-direct.ps1` 可让当前终端走直连。
+
+---
+
+# 上游原文档
+
+以下为上游 `bigchuidw3/spring-ai-agentx` 的原始 README，内容未作改动。
+
+---
+
 # Spring AI AgentX
 
 基于原生 Spring AI 的智能体（Agent）开发框架，提供 ReAct 执行引擎、当前会话记忆、长期记忆、上下文压缩、工具调度、Human-in-the-Loop 等核心能力，帮助开发者快速构建可落地的 Java Agent。
@@ -334,3 +414,7 @@ M2 调整功能的从 0 到 1 教程与升级指南，放在 [docs/core/v1_1_M2]
 ## License
 
 This project is licensed under the [Apache License 2.0](LICENSE).
+
+> **二次开发声明**：本仓库基于上游 Apache-2.0 项目二次开发，保留原 LICENSE 与版权声明。
+> 第三方代码的商用、修改与再分发均遵循 Apache-2.0 条款。
+

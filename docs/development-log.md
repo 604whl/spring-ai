@@ -111,3 +111,299 @@ BUILD SUCCESS
 
 按计划推进 **T1.5**（`sanitizeToolCalls` 非法 JSON 修复）与 **T1.4**（`replaceToolParams` 参数白名单注入），
 两者都在 `ToolCallExecutor` 内，改动小、价值高，且直接对应简历上「工具参数校验与异常隔离」的表述。
+
+---
+
+## 2026-12-06 · 阶段一收官：core 模块单元测试基线（9 个测试类 / 122 用例）
+
+### 问题
+
+T1.2 之后散点式的单类测试无法证明「基线已建立」。阶段一的验收标准是
+**≥ 8 个测试类**且覆盖 `ContextCompactor`、`ToolCallExecutor`、`interrupt` 三个包的关键分支 ——
+需要把剩余 T1.x 任务一次性补齐。
+
+### 分析
+
+需要覆盖的高价值分支（按「被破坏后后果的严重度」排序）：
+
+| 分支 | 被破坏后的后果 |
+|---|---|
+| `executeToolCallsAsync` 的并发收敛 | 消息链不闭合 → 会话状态无法落库 |
+| `closeDanglingToolCalls` | assistant 声明了 tool_call 却无 tool 响应 → **下次 LLM 调用直接 400** |
+| `resolveResumeToolResult` | HITL 审批语义错乱 → 用户点「同意」但工具没执行 |
+| `evictIfNeeded` | 大工具结果撑爆上下文 / 白名单工具被误卸载导致 Agent 读不到文件 |
+| `replaceToolParams` | userId 泄漏或工具入参被 LLM 篡改 |
+| 暂停/恢复状态机 | 多轮 HITL 场景下会话丢失或工具调用被截断 |
+
+### 方案
+
+新增 8 个测试类，累计 **122 个用例**，全部通过：
+
+| 测试类 | 用例 | 覆盖点 |
+|---|---|---|
+| `TokenEstimatorTest` | 6 | 估算单调性 / CJK 成本 / 每消息固定开销 |
+| `ContextCompactorTest` | 12 | 外层门禁、链终止语义、异常吞没、空输入短路 |
+| `CompressionStrategyTest` | 27 | L1-L6 逐层触发条件与产出（L1-L3 不调 LLM，L4-L6 调桩 LLM） |
+| `ToolCallExecutorParamTest` | 12 | `sanitizeToolCalls` + `replaceToolParams` |
+| `ToolCallExecutorEvictionTest` | 11 | `evictIfNeeded` 卸载阈值 / 预览长度 / 白名单排除 |
+| `ToolCallExecutorDanglingTest` | 9 | 链尾 tool call 闭合 |
+| `ToolCallExecutorApprovalTest` | 15 | HITL 审批关键词匹配 / `ask_user` 直通 |
+| `PauseStateStoreTest` | 21 | `PauseState` 快照 / `InMemory` 与 `Jdbc` 两套存储 / TTL 过期 |
+| `ToolCallExecutorTimeoutTest` | 9 | T2.3 超时保护（见下条） |
+
+配套抽出 `CompressionTestSupport`：把「桩 LLM」「记录型 OffloadStore」「消息构造器」
+从各测试类中抽出来，保证 L1-L6 能在**不依赖真实模型**的前提下被精确断言。
+
+### 测试
+
+```
+mvn -o test -pl spring-ai-agentx-core
+
+Tests run: 122, Failures: 0, Errors: 0, Skipped: 0
+BUILD SUCCESS
+```
+
+### 过程中踩的坑
+
+1. **Spring AI 1.1 的 `Prompt.getContents()` 返回 `String` 而非 `List`** ——
+   最初按旧版写法 `prompt.getContents().stream()` 编译失败，
+   改用 `prompt.getInstructions().stream()`（返回 `List<Message>`）通过。
+   **教训**：Spring AI 1.1 的 Prompt API 与 1.0 有 breaking change，不能凭记忆写。
+
+2. **`read_file` 被写死在卸载白名单里** —— 最初用 `read_file` 构造大结果测试「应当被卸载」，
+   结果它命中 `EVICTION_EXCLUDED_TOOLS` 白名单被跳过。把测试工具名改为 `custom_tool` 后通过。
+   **教训**：测试夹具必须避开「被特判」的名字，否则测的是白名单而不是被测逻辑。
+
+3. **`AssistantMessage` 构造器签名变化**（承接 T1.2 的坑）——
+   构造带 `toolCalls` 的消息要用 `AssistantMessage.builder()`。
+
+4. **JDK 没有 `AtomicBooleanArray`** —— 实现并发收敛门禁时本能地写了 `AtomicBooleanArray`，
+   编译报找不到符号，改用 `AtomicIntegerArray`（0=未结算 / 1=已结算）+ CAS 表达同一语义。
+
+5. **PowerShell 写文件引入 UTF-8 BOM** —— `Set-Content -Encoding UTF8` 在 PS 5.1 下会写入 BOM，
+   Java 编译器报 `非法字符: '\ufeff'`。
+   修法：`[System.IO.File]::WriteAllText($p, $c, (New-Object System.Text.UTF8Encoding($false)))`。
+
+---
+
+## 2026-12-06 · T2.3 工具执行超时保护（真实代码改动）
+
+### 问题
+
+`ToolCallExecutor.executeToolCallsAsync` 用 `Schedulers.boundedElastic()` 并行执行工具，
+**没有任何超时机制**。单个工具卡死（网络挂起、文件锁死、死循环）会导致：
+
+1. 该工具的 Future 永不完成 → `completedCount` 永远达不到 `total`；
+2. 主流程等待全部工具收敛 → **Agent 循环永久阻塞**，不返回也不报错；
+3. 消息链无法闭合 → 会话状态不落库 → 整个会话丢失。
+
+这是分布式 Agent 最常见的「静默挂起」故障，而且**监控面板上看不出任何异常**（没有 error span，因为根本没有 error 发生）。
+
+### 分析
+
+要修的核心是**保证 ReAct 循环的每一条 tool_call 都必然有对应 tool 响应**，
+即使工具本身永远不返回。这个不变量一旦破坏，模型下一次调用就会因为
+「assistant 消息里有 tool_calls 但没有 tool 响应」而被 OpenAI 兼容接口拒绝（400）。
+
+设计要点：
+
+- 超时必须是**可配置**的，而不是写死 —— 不同工具（HTTP 调用 vs 本地文件读）的合理超时差异巨大；
+- 超时后要写入**占位 `ToolResponse`** 并标记为失败 —— 保持协议不变量；
+- 超时结算与真实返回之间存在竞态 —— 同一个工具不能既写超时结果又写真实结果；
+- 需要防止**双重 finalize**（超时结算后工具恰好返回）导致消息重复追加。
+
+### 方案
+
+**新增** `ToolExecutionTimeoutException`（自定义异常，携带工具名与超时时长）。
+
+**改造** `ToolCallExecutor.executeToolCallsAsync`：
+
+1. 新增 `toolExecutionTimeoutMillis` 字段 + 重载构造器（保留原构造器，默认值为 0 = 不启用超时，**向后兼容**）；
+2. 每个工具提交后调度一个 **watchdog 定时任务**，到点后对该工具做 CAS 结算：
+   - 用 `AtomicIntegerArray settled` 做「每工具一个结算位」的 CAS 门禁 —— 只有赢得 CAS 的那一方可以写入结果；
+   - 超时方写入占位 `ToolResponse`（内容含工具名与超时时长），`success=false`；
+3. 用 `AtomicBoolean finalized` 做**整体 finalize 的双重保护** —— 保证「批量追加消息」只发生一次，
+   即使超时结算与真实返回并发到达。
+
+**打通配置链路**：
+
+- `AgentLoopExecutor` 的 builder 新增 `toolExecutionTimeoutMillis` 并透传给 `ToolCallExecutor`；
+- `ReactAgent.Builder` 暴露 `.toolExecutionTimeoutMillis(long)`，
+  用户可在构建 Agent 时指定，例如 `ReactAgent.builder().toolExecutionTimeoutMillis(30_000)`。
+
+### 测试
+
+新增 `ToolCallExecutorTimeoutTest`（9 用例），用**阻塞工具**（`CountDownLatch` 永不释放）验证：
+
+| 用例 | 验证点 |
+|---|---|
+| 超时后写入占位响应 | 消息链闭合，`ToolResponse` 内容含超时信息 |
+| 超时工具标记为失败 | `success=false` 传入 trace |
+| 真实返回先到 | 不触发超时结算，正常路径不受影响 |
+| 超时与真实返回竞态 | 只有一个写入者产生结果（不重复追加消息） |
+| finalize 只发生一次 | 消息数量不翻倍 |
+| 未配置超时时 | 行为与改造前完全一致（向后兼容） |
+| 多个工具部分超时 | 快工具正常返回、慢工具走超时，两者都收敛 |
+
+### 测试结果
+
+```
+mvn -o test -pl spring-ai-agentx-core -Dtest=ToolCallExecutorTimeoutTest
+
+Tests run: 9, Failures: 0, Errors: 0, Skipped: 0
+BUILD SUCCESS
+```
+
+### 价值
+
+把一个「静默挂起、无任何错误信号」的故障类型，变成了
+「有明确超时异常 + 有占位响应 + 有 trace 记录 + 会话能落库」的**可观测、可恢复**行为。
+这也直接支撑简历上「工具执行超时保护（避免单工具卡死导致 Agent 循环阻塞）」的表述。
+
+---
+
+## 2026-12-06 · T2.1 / T2.2 压缩可观测性增强（真实代码改动）
+
+### 问题
+
+线上排查上下文压缩时，最常被问的两个问题，**上游完全答不了**：
+
+1. **「为什么这次上下文没被压缩？」**
+   → 门禁未过（消息数/token 都没到阈值）、策略链为空、策略链全部判定跳过 ——
+   这三种情况上游只有一行日志，trace 表里**查不到任何记录**，只能靠猜。
+2. **「压缩是不是彻底失败了？」**
+   → 单个策略抛异常时上游 `log.warn` 后继续下一个；但如果**所有策略都失败**，
+   上下文会静默膨胀直到撑爆 token 预算 —— 而上游在这里也只有一行 `log.warn`，
+   **没有任何 error 级别的信号**，没有任何告警依据。
+
+更关键的是：上游的 `compact()` 方法返回 `void`，
+调用方（`AgentLoopExecutor`）**拿不到任何压缩结果**，无法在 trace 上关联。
+
+### 分析
+
+根本原因是**压缩器的返回值设计缺失**。责任链模式里，「链条跑完了但没触发」是一种正常终态，
+但当前实现把这个终态和「成功」混为一谈，导致：
+
+- 调用方无法区分「压缩了」和「没压缩」；
+- 无法知道「没压缩」是**合理跳过**还是**异常失败**；
+- 无法知道**试过哪些策略、为什么没中**。
+
+要补的是**一条完整的判定链**，而不是零散日志。
+
+### 方案
+
+**新增两个不可变记录类型**（放在 `context/compress/` 包）：
+
+1. `CompactionDecision` —— **单个策略**的判定结果：
+   - `strategyName` 策略名（如 `L1-HistoricalToolList`）
+   - `outcome` 三态：`SKIPPED`（执行了但不触发，链继续）/ `TRIGGERED`（触发，链终止）/ `FAILED`（抛异常，被吞掉后链继续）
+   - `detail` 失败时的异常信息（其余为 null）
+
+2. `CompactionResult` —— **一次压缩尝试**的完整终态：
+   - `status`：`TRIGGERED` / `SKIPPED` / `FAILED`
+   - `gateReason` 未进入策略链的原因（门禁未过 / 策略链为空）
+   - `decisions` 每个策略的判定明细（按执行顺序）
+   - `triggeredBy` 触发压缩的策略名
+   - `beforeTokens` / `afterTokens` / `beforeMessages` / `afterMessages` 前后对比
+   - `durationMs` 耗时
+   - 便捷方法：`compressed()`、`allStrategiesFailed()`、`skippedCount()`、`failedCount()`、`toJson()`
+
+**改造** `ContextCompactor.compact(...)`：
+
+- 新增带 `Consumer<CompactionResult> resultSink` 的重载 —— **保持原方法签名不变**（向后兼容），
+  调用方可通过回调拿到压缩结果；
+- 策略链执行时逐个记录 `CompactionDecision`；
+- 全部失败时打 `log.error`（`COMPACT_FAILED`）并列出每个策略的失败原因 ——
+  这是**必须告警的异常终态**，不能只 warn；
+- 全部跳过时同样产出 `SKIPPED` 终态并带上门禁原因。
+
+**新增 trace 通道**（T2.2 的核心）：
+
+- `TraceManager.traceCompactionSkipped(round, strategy, reason, detailJson, durationMs)`；
+- `TraceStore.saveCompactionSkipped(...)` —— 写入一条 `COMPACT` span，`success=0`，
+  `error_message` 记录未压缩原因，`input_data` 承载各策略判定明细 JSON；
+- 三种未压缩场景分别用 `GATE` / `NO_STRATEGY` / `ALL_SKIPPED` / `ALL_FAILED` 标识，便于 SQL 直接聚合。
+
+**顺带修正** `TraceStore` 的 `JdbcTemplate` 初始化时机：
+原先在构造器里 `new JdbcTemplate(dataSource)`，导致
+「仅为覆写写库方法做断言」的测试桩被迫提供无用的 DataSource。
+改为**延迟初始化**（首次使用时创建），既让测试桩更轻，也让 DataSource 的注入顺序更自由。
+
+### 测试
+
+新增 `CompactionObservabilityTest`（14 用例）：
+
+| 分组 | 验证点 |
+|---|---|
+| 门禁未过 | `status=SKIPPED`、门禁原因明确、策略链未执行、无判定明细 |
+| 触发压缩 | `status=TRIGGERED`、`triggeredBy` 正确、前后 token/消息数记录、链在触发处终止 |
+| 全部跳过 | `status=SKIPPED`、`skippedCount` 正确、每个策略都留下 SKIPPED 判定 |
+| 全部失败 | `status=FAILED`、`failedCount` 正确、每个策略都带失败原因 |
+| 部分失败 | 终态为 `SKIPPED` 而非 `FAILED`（避免误告警） |
+| trace 写入 | 门禁未过也写 trace（`GATE`）、全部失败写 trace（`ALL_FAILED`）且带明细、触发压缩**不**写 skipped trace |
+| 序列化 | `toJson` 含关键字段、正确转义引号与换行 |
+
+用 `RecordingTraceStore`（继承 `TraceStore` 并覆写写库方法）拦截 trace 落库做断言，
+**不引入真实数据库依赖**。
+
+### 测试结果
+
+```
+mvn -o test -pl spring-ai-agentx-core -Dtest=CompactionObservabilityTest
+
+Tests run: 14, Failures: 0, Errors: 0, Skipped: 0
+BUILD SUCCESS
+```
+
+### 价值
+
+「为什么上下文没被压缩」从**不可回答**变成**一条 SQL 就能查出来**。
+这正是上游缺失、且改动小、争议低、合并概率高的增强类型 —— 适合作为向上游提 PR 的首选。
+
+---
+
+## 2026-12-06 · 全量回归与 GitHub 仓库
+
+### 问题
+
+阶段一 + 阶段二的三批改动累积后，需要一次全量回归确认没有互相破坏，
+并把成果推送到 GitHub 公开仓库（简历需要可访问的链接）。
+
+### 分析
+
+- 全量回归必须跑**整个 reactor**（core / rag / samples 三个模块），
+  因为 `TraceStore` 的延迟初始化改动影响了 trace 层的公共构造路径；
+- GitHub 推送在本机有**代理问题**：全局 `http.proxy = 127.0.0.1:7897` 但代理进程未运行，
+  git 访问 GitHub 会报 `Failed to connect to github.com port 443`；
+  解决办法是 `GIT_CONFIG_GLOBAL=NUL` 让 git 忽略全局配置走直连（见 `scripts/git-direct.ps1`）。
+
+### 方案
+
+1. 全量回归：`mvn -o test`（整个 reactor）。
+2. 分批提交，保持每个 commit 语义独立（便于向上游提 PR 时逐个 cherry-pick）：
+   - `663a80f` — test(core): 阶段一测试基线（113 用例 / 8 个测试类）
+   - `6df34a8` — feat(core): 工具执行超时保护（T2.3）
+   - `1aee387` — feat(core): 压缩可观测性（T2.1 / T2.2）
+3. 推送前先建 GitHub 公开仓库并配置 `origin` remote。
+
+### 测试
+
+```
+mvn -o test
+
+[INFO] Tests run: 136, Failures: 0, Errors: 0, Skipped: 0
+[INFO] BUILD SUCCESS
+```
+
+| 模块 | 结果 |
+|---|---|
+| spring-ai-agentx-core | ✅ 136 用例全绿（10 个测试类） |
+| spring-ai-agentx-rag | ✅ BUILD SUCCESS（无测试） |
+| spring-ai-agentx-samples | ✅ BUILD SUCCESS（示例在 `src/main`，`mvn test` 不执行） |
+
+### 遇到的问题
+
+- **创建 GitHub 仓库需要 PAT**：本机未安装 `gh` CLI，环境变量中也没有 `GITHUB_TOKEN`。
+  GitHub API 直连正常（`GET /user` 返回 401 = 需要认证），说明网络没问题，纯粹缺凭据。
+  解决方案：由用户提供一个具备 `repo` 权限的 PAT，或安装 `gh` 后执行 `gh auth login`。
+
