@@ -103,4 +103,30 @@ public class TraceManager {
                 strategy, summaryJson, durationMs,
                 spanStartTime(durationMs));
     }
+
+    /**
+     * 记录一次上下文压缩<b>未发生</b>的 trace（COMPACT span，success=0）。
+     *
+     * <p>用于「压缩没发生」的场景可观测性：</p>
+     * <ul>
+     *   <li>外层门禁未通过 —— 上下文还没到需要压缩的规模；</li>
+     *   <li>所有策略都判定跳过 —— 有策略不适用；</li>
+     *   <li>所有策略都失败 —— <b>异常终态</b>，上下文会静默膨胀直到撑爆 token 预算。</li>
+     * </ul>
+     *
+     * <p>原实现中这三种情况只有一行日志，线上完全不可见 ——
+     * 「为什么上下文没被压缩」是最常见的排查问题。</p>
+     *
+     * @param round      当前 LLM 轮次
+     * @param strategy   压缩标识（GATE / NO_STRATEGY / ALL_SKIPPED / ALL_FAILED）
+     * @param reason     未压缩原因
+     * @param detailJson 判定明细 JSON（各策略的跳过/失败原因）
+     * @param durationMs 耗时（毫秒）
+     */
+    public void traceCompactionSkipped(int round, String strategy, String reason, String detailJson,
+                                       long durationMs) {
+        traceStore.saveCompactionSkipped(sessionId, conversationId, userId, agentKey, parentToolCallId, round,
+                strategy, reason, detailJson, durationMs,
+                spanStartTime(durationMs));
+    }
 }

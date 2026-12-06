@@ -111,6 +111,18 @@ public class TraceStore {
             VALUES (?, ?, ?, ?, ?, ?, ?, 'COMPACT', ?, NULL, NULL, ?, NULL, 0, 0, ?, 1, NULL, ?, NULL)
             """;
 
+    /**
+     * 压缩「未发生」的 COMPACT Span —— success=0，error_message 记录未压缩原因。
+     * input_data 承载各策略的判定明细 JSON。
+     */
+    private static final String INSERT_COMPACT_SKIPPED_SQL = """
+            INSERT INTO agentx_trace (id, session_id, conversation_id, user_id, agent_key, parent_tool_call_id, round,
+                span_type, tool_name, tool_call_id,
+                input_data, output_data, think,
+                prompt_tokens, completion_tokens, duration_ms, success, error_message, created_at, compact_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'COMPACT', ?, NULL, NULL, ?, NULL, 0, 0, ?, 0, ?, ?, NULL)
+            """;
+
     private static final String COUNT_TOOLS_SQL = """
             SELECT COUNT(*) FROM agentx_trace WHERE session_id = ? AND span_type = 'TOOL'
             """;
@@ -119,11 +131,32 @@ public class TraceStore {
             SELECT COUNT(*) FROM agentx_trace WHERE session_id = ? AND span_type = 'TOOL' AND success = 0
             """;
 
-    private final JdbcTemplate jdbcTemplate;
+    private final DataSource dataSource;
+    private volatile JdbcTemplate jdbcTemplate;
     private volatile boolean initialized = false;
 
     public TraceStore(DataSource dataSource) {
-        this.jdbcTemplate = new JdbcTemplate(dataSource);
+        this.dataSource = dataSource;
+    }
+
+    /**
+     * 延迟创建 JdbcTemplate。
+     *
+     * <p>把创建时机从构造期推迟到首次使用，避免「仅为覆写写库方法做断言」的
+     * 测试桩被迫提供一个无用的 DataSource，也让数据源初始化顺序更自由。</p>
+     */
+    private JdbcTemplate jdbc() {
+        JdbcTemplate template = this.jdbcTemplate;
+        if (template == null) {
+            synchronized (this) {
+                template = this.jdbcTemplate;
+                if (template == null) {
+                    template = new JdbcTemplate(dataSource);
+                    this.jdbcTemplate = template;
+                }
+            }
+        }
+        return template;
     }
 
     public void initialize() {
@@ -132,13 +165,13 @@ public class TraceStore {
                 if (!initialized) {
                     // MySQL 专用建表语句（utf8mb4 + 内联注释），表已存在时静默跳过
                     try {
-                        jdbcTemplate.execute(CREATE_TABLE_SQL);
+                        jdbc().execute(CREATE_TABLE_SQL);
                     } catch (Exception e) {
                         log.debug("Table creation skipped (may already exist): {}", e.getMessage());
                     }
                     try {
-                        jdbcTemplate.execute(CREATE_INDEX_SESSION_SQL);
-                        jdbcTemplate.execute(CREATE_INDEX_CONV_SQL);
+                        jdbc().execute(CREATE_INDEX_SESSION_SQL);
+                        jdbc().execute(CREATE_INDEX_CONV_SQL);
                     } catch (Exception e) {
                         log.debug("Index creation skipped: {}", e.getMessage());
                     }
@@ -162,7 +195,7 @@ public class TraceStore {
                      Long compactId) {
         try {
             // success 传 int 而非 boolean：SMALLINT 列在 PG/GaussDB 上 setBoolean 会抛类型错误
-            jdbcTemplate.update(INSERT_LLM_SQL,
+            jdbc().update(INSERT_LLM_SQL,
                     IdWorker.getId(), sessionId, conversationId, userId, agentKey, parentToolCallId, round,
                     inputData, outputData, think,
                     promptTokens, completionTokens, durationMs,
@@ -185,7 +218,7 @@ public class TraceStore {
                          String arguments, String result,
                          boolean success, long durationMs, String errorMessage, LocalDateTime eventTime) {
         try {
-            jdbcTemplate.update(INSERT_TOOL_SQL,
+            jdbc().update(INSERT_TOOL_SQL,
                     IdWorker.getId(), sessionId, conversationId, userId, agentKey, parentToolCallId, round,
                     toolName, toolCallId,
                     arguments, result,
@@ -209,7 +242,7 @@ public class TraceStore {
                                long durationMs, LocalDateTime eventTime) {
         long id = IdWorker.getId();
         try {
-            jdbcTemplate.update(INSERT_COMPACT_SQL,
+            jdbc().update(INSERT_COMPACT_SQL,
                     id, sessionId, conversationId, userId, agentKey, parentToolCallId, round,
                     strategy, summaryJson,
                     durationMs, eventTime);
@@ -221,11 +254,33 @@ public class TraceStore {
     }
 
     /**
+     * 同步写入一条「压缩未发生」的 COMPACT Span（success=0）。失败仅打日志，不抛异常。
+     *
+     * @param strategy    压缩策略名（门禁未过时为 {@code GATE} 或策略链为空时为 {@code NO_STRATEGY}）
+     * @param reason      未压缩原因
+     * @param detailJson  判定明细 JSON（各策略的跳过/失败原因）
+     */
+    public void saveCompactionSkipped(long sessionId, String conversationId, String userId, String agentKey,
+                                      String parentToolCallId, int round,
+                                      String strategy, String reason, String detailJson,
+                                      long durationMs, LocalDateTime eventTime) {
+        try {
+            jdbc().update(INSERT_COMPACT_SKIPPED_SQL,
+                    IdWorker.getId(), sessionId, conversationId, userId, agentKey, parentToolCallId, round,
+                    strategy, detailJson,
+                    durationMs, reason, eventTime);
+        } catch (Exception e) {
+            log.warn("[TraceStore] Failed to save skipped compaction span: sessionId={}, round={}, error={}",
+                    sessionId, round, e.getMessage());
+        }
+    }
+
+    /**
      * 统计本次调用的工具执行总次数（按 session_id 限定，跨 HITL 暂停/恢复累计准确）。
      */
     public long countTools(long sessionId) {
         try {
-            Long count = jdbcTemplate.queryForObject(COUNT_TOOLS_SQL, Long.class, sessionId);
+            Long count = jdbc().queryForObject(COUNT_TOOLS_SQL, Long.class, sessionId);
             return count != null ? count : 0;
         } catch (Exception e) {
             log.warn("[TraceStore] Failed to count tools: sessionId={}, error={}", sessionId, e.getMessage());
@@ -238,7 +293,7 @@ public class TraceStore {
      */
     public long countToolFailures(long sessionId) {
         try {
-            Long count = jdbcTemplate.queryForObject(COUNT_TOOL_FAILURES_SQL, Long.class, sessionId);
+            Long count = jdbc().queryForObject(COUNT_TOOL_FAILURES_SQL, Long.class, sessionId);
             return count != null ? count : 0;
         } catch (Exception e) {
             log.warn("[TraceStore] Failed to count tool failures: sessionId={}, error={}", sessionId, e.getMessage());
