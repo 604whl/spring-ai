@@ -30,7 +30,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 
 /**
  * 工具调用执行器 — 负责工具执行、结果收集、消息组装。
@@ -59,6 +61,15 @@ public class ToolCallExecutor {
             "context_reload", "read_file", "write_file", "edit_file",
             "list_files", "glob_files", "grep", "TodoWrite");
 
+    /**
+     * 工具执行超时默认阈值（毫秒）。0 表示<b>禁用</b>超时保护（保持上游默认行为）。
+     *
+     * <p>默认关闭的理由：工具执行时长高度依赖业务（本地文件读秒级、远程 MCP 可能分钟级），
+     * 框架无从得知合理上限，贸然设默认值会误伤慢但正常的工具。
+     * 需要保护时由使用者显式配置 {@link #toolExecutionTimeoutMillis}。</p>
+     */
+    public static final long DEFAULT_TOOL_EXECUTION_TIMEOUT_MILLIS = 0L;
+
     private final Map<String, ToolCallback> toolMap;
     private final ObjectMapper objectMapper;
     private final String askUserToolName;
@@ -66,15 +77,41 @@ public class ToolCallExecutor {
     private final OffloadStore offloadStore;
     private final int toolResultEvictionChars;
 
+    /**
+     * 工具执行超时阈值（毫秒）。{@code <= 0} 表示禁用超时保护。
+     *
+     * <p>异步工具执行原本<b>没有任何超时机制</b>：工具卡死（网络挂起、线程死锁）会导致
+     * {@code completedCount} 永远达不到 total → 消息链不闭合 → Agent 循环永久阻塞、
+     * 会话状态永远不落库。启用超时后，看门狗线程会在阈值到达时替卡死的工具结算，
+     * 保证「每个 tool_call 必跟 tool 响应」的协议不变量始终成立。</p>
+     */
+    private final long toolExecutionTimeoutMillis;
+
     public ToolCallExecutor(Map<String, ToolCallback> toolMap, ObjectMapper objectMapper,
                             String askUserToolName, HookManager hookManager,
                             OffloadStore offloadStore, int toolResultEvictionChars) {
+        this(toolMap, objectMapper, askUserToolName, hookManager, offloadStore,
+                toolResultEvictionChars, DEFAULT_TOOL_EXECUTION_TIMEOUT_MILLIS);
+    }
+
+    public ToolCallExecutor(Map<String, ToolCallback> toolMap, ObjectMapper objectMapper,
+                            String askUserToolName, HookManager hookManager,
+                            OffloadStore offloadStore, int toolResultEvictionChars,
+                            long toolExecutionTimeoutMillis) {
         this.toolMap = toolMap;
         this.objectMapper = objectMapper;
         this.askUserToolName = askUserToolName;
         this.hookManager = hookManager;
         this.offloadStore = offloadStore;
         this.toolResultEvictionChars = toolResultEvictionChars;
+        this.toolExecutionTimeoutMillis = toolExecutionTimeoutMillis;
+    }
+
+    /**
+     * 当前生效的工具执行超时阈值（毫秒）。0 表示未启用。
+     */
+    public long toolExecutionTimeoutMillis() {
+        return toolExecutionTimeoutMillis;
     }
 
     /**
@@ -277,65 +314,189 @@ public class ToolCallExecutor {
                                       AgentRuntimeContext runtimeCtx,
                                       Runnable onComplete) {
         int total = toolCalls.size();
+        if (total == 0) {
+            onComplete.run();
+            return;
+        }
         AtomicInteger completedCount = new AtomicInteger(0);
         List<List<Message>> results = new ArrayList<>(total);
         for (int i = 0; i < total; i++) results.add(null);
         List<ToolExecDetail> execDetails = new ArrayList<>(total);
         for (int i = 0; i < total; i++) execDetails.add(null);
 
+        // 每个工具一个「结算闸门」：CAS 保证无论正常结束还是超时看门狗先到，
+        // 都只有一方能写入 results/execDetails，避免同一 tool_call 出现两条 tool 响应。
+        AtomicIntegerArray settled = new AtomicIntegerArray(total);
+        // 收尾闸门：保证 onComplete 恰好触发一次（正常完成与超时兜底都可能抢到）
+        AtomicBoolean finalized = new AtomicBoolean(false);
+        // 各工具的起始时刻（看门狗据此计算截止时刻）
+        long[] toolStarts = new long[total];
+
         for (int i = 0; i < toolCalls.size(); i++) {
             final int index = i;
             AssistantMessage.ToolCall tc = toolCalls.get(i);
+            toolStarts[index] = System.currentTimeMillis();
 
             Schedulers.boundedElastic().schedule(() -> {
                 long toolStart = System.currentTimeMillis();
                 try {
                     PauseState child = childSnapshots != null ? childSnapshots.get(tc.id()) : null;
                     ToolExecutionResult toolResult = executeSingleTool(tc, params, sink, runtimeCtx, child);
-                    results.set(index, collectToolCallMessages(tc, toolResult));
-                    execDetails.set(index, new ToolExecDetail(tc, toolResult.rawResult(), null,
-                            System.currentTimeMillis() - toolStart));
+                    settle(index, settled, completedCount, finalized, results, execDetails, tc,
+                            collectToolCallMessages(tc, toolResult), toolResult.rawResult(), null,
+                            System.currentTimeMillis() - toolStart,
+                            messages, runtimeCtx, sink, onComplete);
                 } catch (Exception ex) {
                     log.error("Unexpected error in tool execution: {} - {}", tc.name(), ex.getMessage());
-                    results.set(index, collectToolCallErrorMessages(tc, ex));
-                    execDetails.set(index, new ToolExecDetail(tc, null, ex,
-                            System.currentTimeMillis() - toolStart));
-                } finally {
-                    int completed = completedCount.incrementAndGet();
-                    if (completed >= total) {
-                        // 与中断回调互斥，避免中断补占位与工具结果双写消息链
-                        synchronized (messages) {
-                            appendResultsInOrder(results, messages);
-                            if (runtimeCtx != null) {
-                                for (List<Message> result : results) {
-                                    runtimeCtx.appendOriginalMessages(result);
-                                }
-                            }
-                        }
-
-                        for (ToolExecDetail detail : execDetails) {
-                            if (detail.error == null) {
-                                sink.tryEmitNext(new AgentStreamEvent.ToolEnd(
-                                        detail.toolCall.name(), detail.toolCall.id(), detail.rawResult));
-
-                                if (runtimeCtx != null && !hookManager.isEmpty()) {
-                                    hookManager.fireEvent(new AfterToolExecutionEvent(
-                                            runtimeCtx,
-                                            detail.toolCall.name(),
-                                            detail.toolCall.id(),
-                                            detail.toolCall.arguments(),
-                                            detail.rawResult,
-                                            true,
-                                            detail.durationMs));
-                                }
-                            }
-                        }
-
-                        onComplete.run();
-                    }
+                    settle(index, settled, completedCount, finalized, results, execDetails, tc,
+                            collectToolCallErrorMessages(tc, ex), null, ex,
+                            System.currentTimeMillis() - toolStart,
+                            messages, runtimeCtx, sink, onComplete);
                 }
             });
+
+            // 超时看门狗：工具卡死时替它结算，保证消息链不悬空、Agent 循环能收敛
+            if (toolExecutionTimeoutMillis > 0) {
+                scheduleTimeoutWatchdog(index, settled, completedCount, finalized, results, execDetails,
+                        tc, toolStarts[index], messages, runtimeCtx, sink, onComplete);
+            }
         }
+    }
+
+    /**
+     * 单个工具的结算：CAS 保证「正常结束」与「超时看门狗」只有一方生效。
+     *
+     * <p>只有抢到闸门的一方才会推进 {@code completedCount} —— 这样每个工具
+     * 恰好贡献一次计数，无论它是被正常完成还是被超时兜底结算。</p>
+     */
+    private void settle(int index, AtomicIntegerArray settled,
+                        AtomicInteger completedCount, AtomicBoolean finalized,
+                        List<List<Message>> results, List<ToolExecDetail> execDetails,
+                        AssistantMessage.ToolCall tc, List<Message> collected,
+                        String rawResult, Exception error, long durationMs,
+                        List<Message> messages, AgentRuntimeContext runtimeCtx,
+                        Sinks.Many<AgentStreamEvent> sink, Runnable onComplete) {
+        if (settled.getAndIncrement(index) != 0) {
+            // 超时看门狗已先一步结算 —— 丢弃本次结果，避免同一 tool_call 产生两条响应
+            log.warn("[ToolTimeout] Tool '{}' completed after timeout settlement, result discarded",
+                    tc.name());
+            return;
+        }
+        results.set(index, collected);
+        execDetails.set(index, new ToolExecDetail(tc, rawResult, error, durationMs));
+        finishIfAllDone(completedCount, finalized, total(results), results, execDetails, messages,
+                runtimeCtx, sink, onComplete);
+    }
+
+    /**
+     * 超时看门狗：到达阈值仍未结算时，写入一条「超时失败」占位 ToolResponse。
+     *
+     * <p>超时本身是<b>可观测的失败</b>，不能伪装成成功：占位结果明确告知 LLM
+     * 该工具超时未完成，LLM 可据此改用其他工具或向用户说明。</p>
+     *
+     * <p>关键：看门狗结算后同样会推进完成计数并触发收尾 ——
+     * 否则工具真卡死（线程永不返回）时，{@code onComplete} 永远不会触发，
+     * Agent 循环依旧会挂死，超时保护就白做了。</p>
+     */
+    private void scheduleTimeoutWatchdog(int index, AtomicIntegerArray settled,
+                                         AtomicInteger completedCount, AtomicBoolean finalized,
+                                         List<List<Message>> results, List<ToolExecDetail> execDetails,
+                                         AssistantMessage.ToolCall tc, long toolStart,
+                                         List<Message> messages, AgentRuntimeContext runtimeCtx,
+                                         Sinks.Many<AgentStreamEvent> sink, Runnable onComplete) {
+        long deadline = toolStart + toolExecutionTimeoutMillis;
+        Schedulers.boundedElastic().schedule(() -> {
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining > 0) {
+                // 提前唤醒（调度抖动）—— 重新排期直到真正到达截止时刻
+                scheduleTimeoutWatchdog(index, settled, completedCount, finalized, results, execDetails,
+                        tc, toolStart, messages, runtimeCtx, sink, onComplete);
+                return;
+            }
+            if (settled.getAndIncrement(index) != 0) {
+                // 工具已正常结束
+                return;
+            }
+            String message = tc.name() + " 工具执行超时（超过 " + toolExecutionTimeoutMillis
+                    + " 毫秒未返回），已终止等待。请评估是否改用其他方式获取结果。";
+            log.warn("[ToolTimeout] {}", message);
+
+            Message placeholder = ToolResponseMessage.builder()
+                    .responses(List.of(new ToolResponseMessage.ToolResponse(
+                            tc.id(), tc.name(), message)))
+                    .build();
+            results.set(index, List.of(placeholder));
+            execDetails.set(index, new ToolExecDetail(tc, message,
+                    new ToolExecutionTimeoutException(tc.name(), toolExecutionTimeoutMillis),
+                    toolExecutionTimeoutMillis));
+
+            finishIfAllDone(completedCount, finalized, total(results), results, execDetails, messages,
+                    runtimeCtx, sink, onComplete);
+        }, toolExecutionTimeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * 全部工具结算后收尾：按原始顺序追加消息、发射 ToolEnd 事件、触发 onComplete。
+     *
+     * <p>{@code finalized} 的 CAS 保证收尾恰好执行一次 —— 正常路径与超时兜底路径
+     * 可能同时到达终点，必须去重，否则消息链会被追加两次。</p>
+     */
+    private void finishIfAllDone(AtomicInteger completedCount, AtomicBoolean finalized, int total,
+                                 List<List<Message>> results, List<ToolExecDetail> execDetails,
+                                 List<Message> messages, AgentRuntimeContext runtimeCtx,
+                                 Sinks.Many<AgentStreamEvent> sink, Runnable onComplete) {
+        int completed = completedCount.incrementAndGet();
+        if (completed < total) {
+            return;
+        }
+        if (!finalized.compareAndSet(false, true)) {
+            // 已有人完成收尾
+            return;
+        }
+        // 与中断回调互斥，避免中断补占位与工具结果双写消息链
+        synchronized (messages) {
+            appendResultsInOrder(results, messages);
+            if (runtimeCtx != null) {
+                for (List<Message> result : results) {
+                    runtimeCtx.appendOriginalMessages(result);
+                }
+            }
+        }
+
+        for (ToolExecDetail detail : execDetails) {
+            if (detail == null) {
+                continue;
+            }
+            if (detail.error == null) {
+                sink.tryEmitNext(new AgentStreamEvent.ToolEnd(
+                        detail.toolCall.name(), detail.toolCall.id(), detail.rawResult));
+
+                if (runtimeCtx != null && !hookManager.isEmpty()) {
+                    hookManager.fireEvent(new AfterToolExecutionEvent(
+                            runtimeCtx,
+                            detail.toolCall.name(),
+                            detail.toolCall.id(),
+                            detail.toolCall.arguments(),
+                            detail.rawResult,
+                            true,
+                            detail.durationMs));
+                }
+            } else if (detail.error instanceof ToolExecutionTimeoutException) {
+                // 超时被终止的工具同样要发 ToolEnd —— 前端需要知道该工具已结束（失败态），
+                // 否则会一直等待一个永远不会到来的事件
+                sink.tryEmitNext(new AgentStreamEvent.ToolEnd(
+                        detail.toolCall.name(), detail.toolCall.id(), detail.rawResult));
+            }
+        }
+
+        onComplete.run();
+    }
+
+    /**
+     * 工具总数（{@code results} 列表长度即总数）。
+     */
+    private int total(List<List<Message>> results) {
+        return results.size();
     }
 
     /**

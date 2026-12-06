@@ -107,6 +107,11 @@ public class ReactAgent {
     private final ThinkingMode thinkingMode;
     private final int maxRetries;
     private final ContextPolicy contextPolicy;
+    /**
+     * 工具执行超时阈值（毫秒）。0 = 禁用超时保护。
+     * 异步工具执行若无超时保护，工具卡死会导致 Agent 的 ReAct 循环永久阻塞。
+     */
+    private final long toolExecutionTimeoutMillis;
     private final SandboxConfig sandboxConfig;
     private final SandboxManager sandboxManager;
     private final DeferredToolRegistry deferredToolRegistry;
@@ -177,6 +182,7 @@ public class ReactAgent {
         this.thinkingMode = builder.thinkingMode;
         this.maxRetries = builder.maxRetries;
         this.contextPolicy = builder.contextPolicy;
+        this.toolExecutionTimeoutMillis = builder.toolExecutionTimeoutMillis;
         this.sandboxConfig = builder.sandboxConfig;
         this.sandboxManager = buildSandboxManager(builder);
         this.traceStore = traceStore;
@@ -269,7 +275,8 @@ public class ReactAgent {
                 .observationRegistry(observationRegistry)
                 .offloadStore(offloadStore)
                 .toolResultEvictionChars(this.contextPolicy != null
-                        ? this.contextPolicy.toolResultEvictionChars() : 0);
+                        ? this.contextPolicy.toolResultEvictionChars() : 0)
+                .toolExecutionTimeoutMillis(this.toolExecutionTimeoutMillis);
 
         // 上下文压缩（可选，按需引入 ContextCompactionHook）
         if (this.contextPolicy != null) {
@@ -672,6 +679,8 @@ public class ReactAgent {
         private ThinkingMode thinkingMode = ThinkingMode.DISABLED;
         private int maxRetries = 3;
         private ContextPolicy contextPolicy;
+        /** 工具执行超时阈值（毫秒），0 = 禁用超时保护 */
+        private long toolExecutionTimeoutMillis = 0L;
         private SandboxConfig sandboxConfig;
         private DeferredToolRegistry deferredToolRegistry;
         private boolean enableTrace = true;
@@ -952,6 +961,32 @@ public class ReactAgent {
          */
         public Builder contextPolicy(ContextPolicy contextPolicy) {
             this.contextPolicy = contextPolicy;
+            return this;
+        }
+
+        /**
+         * 配置工具执行超时阈值（毫秒），启用工具执行超时保护。
+         *
+         * <p><b>为什么需要</b>：异步工具执行原本没有任何超时机制 ——
+         * 工具卡死（网络挂起、线程死锁、远程 MCP 无响应）会导致 Agent 的 ReAct 循环
+         * <b>永久阻塞</b>：工具结果永远不返回 → {@code completedCount} 达不到总数 →
+         * 消息链不闭合 → 会话状态永远不落库 → 该会话彻底卡死，只能人工介入。</p>
+         *
+         * <p>启用后，框架为每个工具调用启动一个看门狗。到达阈值仍未返回时，
+         * 看门狗替该工具写入一条<b>明确标记为超时的失败占位</b> ToolResponse，
+         * 保证「每个 tool_call 必跟一个同 id 的 tool 响应」这一 LLM 协议不变量始终成立，
+         * Agent 循环得以收敛并继续下一轮。</p>
+         *
+         * <p><b>默认禁用</b>（阈值为 0）：工具执行时长高度依赖业务 ——
+         * 本地文件读是秒级，远程 MCP 可能数分钟，框架无从得知合理上限，
+         * 贸然设默认值会误伤慢但正常的工具。需要保护时由使用者显式开启。</p>
+         *
+         * <p>示例：{@code .toolExecutionTimeoutMillis(60_000)} 表示单个工具最多执行 60 秒。</p>
+         *
+         * @param timeoutMillis 超时阈值（毫秒），0 或负数表示禁用
+         */
+        public Builder toolExecutionTimeoutMillis(long timeoutMillis) {
+            this.toolExecutionTimeoutMillis = timeoutMillis;
             return this;
         }
 

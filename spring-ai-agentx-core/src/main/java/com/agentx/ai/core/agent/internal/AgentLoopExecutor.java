@@ -167,7 +167,8 @@ public class AgentLoopExecutor {
 
         // 工具调用执行器
         this.toolCallExecutor = new ToolCallExecutor(toolMap, new ObjectMapper(),
-                builder.askUserToolName, hookManager, builder.offloadStore, builder.toolResultEvictionChars);
+                builder.askUserToolName, hookManager, builder.offloadStore, builder.toolResultEvictionChars,
+                builder.toolExecutionTimeoutMillis);
     }
 
     public static Builder builder() {
@@ -200,6 +201,8 @@ public class AgentLoopExecutor {
         private ObservationRegistry observationRegistry;
         private OffloadStore offloadStore;
         private int toolResultEvictionChars;
+        /** 工具执行超时阈值（毫秒），0 = 禁用 */
+        private long toolExecutionTimeoutMillis = 0L;
 
         public Builder chatClient(ChatClient v) {
             this.chatClient = v;
@@ -258,6 +261,14 @@ public class AgentLoopExecutor {
 
         public Builder toolResultEvictionChars(int v) {
             this.toolResultEvictionChars = v;
+            return this;
+        }
+
+        /**
+         * 工具执行超时阈值（毫秒）。0 表示禁用超时保护（默认）。
+         */
+        public Builder toolExecutionTimeoutMillis(long v) {
+            this.toolExecutionTimeoutMillis = v;
             return this;
         }
 
