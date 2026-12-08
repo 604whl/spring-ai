@@ -33,6 +33,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 工具调用执行器 — 负责工具执行、结果收集、消息组装。
@@ -156,7 +157,6 @@ public class ToolCallExecutor {
                     System.currentTimeMillis() - toolStart, notFound);
             return errorResult(toolName, notFound);
         }
-
         // 先按工具的 inputSchema 过滤，只注入该工具真实声明的字段（避免 MCP 服务端严格校验报错）
         argsJson = replaceToolParams(callback, argsJson, params);
 
@@ -198,7 +198,7 @@ public class ToolCallExecutor {
                 System.currentTimeMillis() - toolStart, null);
         // 超长工具结果源头卸载：offload 全文，上下文只留首尾预览 + context_reload 提示（trace 已记录完整结果）
         String contextResult = evictIfNeeded(toolName, toolCall.id(), rawResult, params, runtimeCtx);
-        return new ToolExecutionResult(contextResult);
+        return new ToolExecutionResult(contextResult, true);
     }
 
     /**
@@ -319,10 +319,6 @@ public class ToolCallExecutor {
             return;
         }
         AtomicInteger completedCount = new AtomicInteger(0);
-        List<List<Message>> results = new ArrayList<>(total);
-        for (int i = 0; i < total; i++) results.add(null);
-        List<ToolExecDetail> execDetails = new ArrayList<>(total);
-        for (int i = 0; i < total; i++) execDetails.add(null);
 
         // 每个工具一个「结算闸门」：CAS 保证无论正常结束还是超时看门狗先到，
         // 都只有一方能写入 results/execDetails，避免同一 tool_call 出现两条 tool 响应。
@@ -331,6 +327,15 @@ public class ToolCallExecutor {
         AtomicBoolean finalized = new AtomicBoolean(false);
         // 各工具的起始时刻（看门狗据此计算截止时刻）
         long[] toolStarts = new long[total];
+        // 结果槽位改为 AtomicReference 数组：普通 ArrayList 的并发 set(index, x) 不保证
+        // 跨线程可见性 —— 赢得 finalized CAS 的线程可能读到 null（其他线程刚写入但未同步）。
+        // AtomicReference 的写是 volatile 写，读是 volatile 读，跨线程可见性由 JMM 保证。
+        AtomicReference<List<Message>>[] resultSlots = new AtomicReference[total];
+        AtomicReference<ToolExecDetail>[] detailSlots = new AtomicReference[total];
+        for (int i = 0; i < total; i++) {
+            resultSlots[i] = new AtomicReference<>();
+            detailSlots[i] = new AtomicReference<>();
+        }
 
         for (int i = 0; i < toolCalls.size(); i++) {
             final int index = i;
@@ -342,14 +347,15 @@ public class ToolCallExecutor {
                 try {
                     PauseState child = childSnapshots != null ? childSnapshots.get(tc.id()) : null;
                     ToolExecutionResult toolResult = executeSingleTool(tc, params, sink, runtimeCtx, child);
-                    settle(index, settled, completedCount, finalized, results, execDetails, tc,
-                            collectToolCallMessages(tc, toolResult), toolResult.rawResult(), null,
+                    settle(index, settled, completedCount, finalized, resultSlots, detailSlots, tc,
+                            collectToolCallMessages(tc, toolResult), toolResult.rawResult(),
+                            toolResult.success(), null,
                             System.currentTimeMillis() - toolStart,
                             messages, runtimeCtx, sink, onComplete);
                 } catch (Exception ex) {
                     log.error("Unexpected error in tool execution: {} - {}", tc.name(), ex.getMessage());
-                    settle(index, settled, completedCount, finalized, results, execDetails, tc,
-                            collectToolCallErrorMessages(tc, ex), null, ex,
+                    settle(index, settled, completedCount, finalized, resultSlots, detailSlots, tc,
+                            collectToolCallErrorMessages(tc, ex), null, false, ex,
                             System.currentTimeMillis() - toolStart,
                             messages, runtimeCtx, sink, onComplete);
                 }
@@ -357,7 +363,7 @@ public class ToolCallExecutor {
 
             // 超时看门狗：工具卡死时替它结算，保证消息链不悬空、Agent 循环能收敛
             if (toolExecutionTimeoutMillis > 0) {
-                scheduleTimeoutWatchdog(index, settled, completedCount, finalized, results, execDetails,
+                scheduleTimeoutWatchdog(index, settled, completedCount, finalized, resultSlots, detailSlots,
                         tc, toolStarts[index], messages, runtimeCtx, sink, onComplete);
             }
         }
@@ -371,9 +377,10 @@ public class ToolCallExecutor {
      */
     private void settle(int index, AtomicIntegerArray settled,
                         AtomicInteger completedCount, AtomicBoolean finalized,
-                        List<List<Message>> results, List<ToolExecDetail> execDetails,
+                        AtomicReference<List<Message>>[] resultSlots,
+                        AtomicReference<ToolExecDetail>[] detailSlots,
                         AssistantMessage.ToolCall tc, List<Message> collected,
-                        String rawResult, Exception error, long durationMs,
+                        String rawResult, boolean success, Exception error, long durationMs,
                         List<Message> messages, AgentRuntimeContext runtimeCtx,
                         Sinks.Many<AgentStreamEvent> sink, Runnable onComplete) {
         if (settled.getAndIncrement(index) != 0) {
@@ -382,9 +389,9 @@ public class ToolCallExecutor {
                     tc.name());
             return;
         }
-        results.set(index, collected);
-        execDetails.set(index, new ToolExecDetail(tc, rawResult, error, durationMs));
-        finishIfAllDone(completedCount, finalized, total(results), results, execDetails, messages,
+        resultSlots[index].set(collected);
+        detailSlots[index].set(new ToolExecDetail(tc, rawResult, success, error, durationMs));
+        finishIfAllDone(completedCount, finalized, total(resultSlots), resultSlots, detailSlots, messages,
                 runtimeCtx, sink, onComplete);
     }
 
@@ -400,7 +407,8 @@ public class ToolCallExecutor {
      */
     private void scheduleTimeoutWatchdog(int index, AtomicIntegerArray settled,
                                          AtomicInteger completedCount, AtomicBoolean finalized,
-                                         List<List<Message>> results, List<ToolExecDetail> execDetails,
+                                         AtomicReference<List<Message>>[] resultSlots,
+                                         AtomicReference<ToolExecDetail>[] detailSlots,
                                          AssistantMessage.ToolCall tc, long toolStart,
                                          List<Message> messages, AgentRuntimeContext runtimeCtx,
                                          Sinks.Many<AgentStreamEvent> sink, Runnable onComplete) {
@@ -408,9 +416,10 @@ public class ToolCallExecutor {
         Schedulers.boundedElastic().schedule(() -> {
             long remaining = deadline - System.currentTimeMillis();
             if (remaining > 0) {
-                // 提前唤醒（调度抖动）—— 重新排期直到真正到达截止时刻
-                scheduleTimeoutWatchdog(index, settled, completedCount, finalized, results, execDetails,
-                        tc, toolStart, messages, runtimeCtx, sink, onComplete);
+                // 提前唤醒（调度抖动）—— 按「剩余时间」重新排期，而不是再等一个完整周期。
+                // 若按完整周期重排，实际超时点会漂移到 2 倍阈值，超时保护就形同虚设。
+                rescheduleTimeoutWatchdog(index, settled, completedCount, finalized, resultSlots, detailSlots,
+                        tc, deadline, remaining, messages, runtimeCtx, sink, onComplete);
                 return;
             }
             if (settled.getAndIncrement(index) != 0) {
@@ -425,14 +434,52 @@ public class ToolCallExecutor {
                     .responses(List.of(new ToolResponseMessage.ToolResponse(
                             tc.id(), tc.name(), message)))
                     .build();
-            results.set(index, List.of(placeholder));
-            execDetails.set(index, new ToolExecDetail(tc, message,
+            resultSlots[index].set(List.of(placeholder));
+            detailSlots[index].set(new ToolExecDetail(tc, message, false,
                     new ToolExecutionTimeoutException(tc.name(), toolExecutionTimeoutMillis),
                     toolExecutionTimeoutMillis));
 
-            finishIfAllDone(completedCount, finalized, total(results), results, execDetails, messages,
+            finishIfAllDone(completedCount, finalized, total(resultSlots), resultSlots, detailSlots, messages,
                     runtimeCtx, sink, onComplete);
         }, toolExecutionTimeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * 看门狗提前醒来后的重排期：按剩余时间重新调度，保证实际超时点不漂移。
+     */
+    private void rescheduleTimeoutWatchdog(int index, AtomicIntegerArray settled,
+                                           AtomicInteger completedCount, AtomicBoolean finalized,
+                                           AtomicReference<List<Message>>[] resultSlots,
+                                           AtomicReference<ToolExecDetail>[] detailSlots,
+                                           AssistantMessage.ToolCall tc, long deadline, long remaining,
+                                           List<Message> messages, AgentRuntimeContext runtimeCtx,
+                                           Sinks.Many<AgentStreamEvent> sink, Runnable onComplete) {
+        Schedulers.boundedElastic().schedule(() -> {
+            long left = deadline - System.currentTimeMillis();
+            if (left > 0) {
+                rescheduleTimeoutWatchdog(index, settled, completedCount, finalized, resultSlots, detailSlots,
+                        tc, deadline, left, messages, runtimeCtx, sink, onComplete);
+                return;
+            }
+            if (settled.getAndIncrement(index) != 0) {
+                return;
+            }
+            String message = tc.name() + " 工具执行超时（超过 " + toolExecutionTimeoutMillis
+                    + " 毫秒未返回），已终止等待。请评估是否改用其他方式获取结果。";
+            log.warn("[ToolTimeout] {}", message);
+
+            Message placeholder = ToolResponseMessage.builder()
+                    .responses(List.of(new ToolResponseMessage.ToolResponse(
+                            tc.id(), tc.name(), message)))
+                    .build();
+            resultSlots[index].set(List.of(placeholder));
+            detailSlots[index].set(new ToolExecDetail(tc, message, false,
+                    new ToolExecutionTimeoutException(tc.name(), toolExecutionTimeoutMillis),
+                    toolExecutionTimeoutMillis));
+
+            finishIfAllDone(completedCount, finalized, total(resultSlots), resultSlots, detailSlots, messages,
+                    runtimeCtx, sink, onComplete);
+        }, Math.max(1L, remaining), java.util.concurrent.TimeUnit.MILLISECONDS);
     }
 
     /**
@@ -442,7 +489,8 @@ public class ToolCallExecutor {
      * 可能同时到达终点，必须去重，否则消息链会被追加两次。</p>
      */
     private void finishIfAllDone(AtomicInteger completedCount, AtomicBoolean finalized, int total,
-                                 List<List<Message>> results, List<ToolExecDetail> execDetails,
+                                 AtomicReference<List<Message>>[] resultSlots,
+                                 AtomicReference<ToolExecDetail>[] detailSlots,
                                  List<Message> messages, AgentRuntimeContext runtimeCtx,
                                  Sinks.Many<AgentStreamEvent> sink, Runnable onComplete) {
         int completed = completedCount.incrementAndGet();
@@ -455,37 +503,43 @@ public class ToolCallExecutor {
         }
         // 与中断回调互斥，避免中断补占位与工具结果双写消息链
         synchronized (messages) {
-            appendResultsInOrder(results, messages);
+            appendResultsInOrder(resultSlots, messages);
             if (runtimeCtx != null) {
-                for (List<Message> result : results) {
-                    runtimeCtx.appendOriginalMessages(result);
+                for (AtomicReference<List<Message>> slot : resultSlots) {
+                    List<Message> result = slot.get();
+                    if (result != null) {
+                        runtimeCtx.appendOriginalMessages(result);
+                    }
                 }
             }
         }
 
-        for (ToolExecDetail detail : execDetails) {
+        for (AtomicReference<ToolExecDetail> slot : detailSlots) {
+            ToolExecDetail detail = slot.get();
             if (detail == null) {
                 continue;
             }
-            if (detail.error == null) {
+            if (detail.success()) {
                 sink.tryEmitNext(new AgentStreamEvent.ToolEnd(
                         detail.toolCall.name(), detail.toolCall.id(), detail.rawResult));
-
-                if (runtimeCtx != null && !hookManager.isEmpty()) {
-                    hookManager.fireEvent(new AfterToolExecutionEvent(
-                            runtimeCtx,
-                            detail.toolCall.name(),
-                            detail.toolCall.id(),
-                            detail.toolCall.arguments(),
-                            detail.rawResult,
-                            true,
-                            detail.durationMs));
-                }
-            } else if (detail.error instanceof ToolExecutionTimeoutException) {
-                // 超时被终止的工具同样要发 ToolEnd —— 前端需要知道该工具已结束（失败态），
+            } else {
+                // 失败（含超时）同样要发 ToolEnd —— 前端需要知道该工具已结束（失败态），
                 // 否则会一直等待一个永远不会到来的事件
                 sink.tryEmitNext(new AgentStreamEvent.ToolEnd(
                         detail.toolCall.name(), detail.toolCall.id(), detail.rawResult));
+            }
+
+            // 无论成败都触发 AfterToolExecutionEvent，success 必须如实反映执行结果 ——
+            // 否则下游 Hook（阶段输出、审计、统计）会把失败当成成功。
+            if (runtimeCtx != null && !hookManager.isEmpty()) {
+                hookManager.fireEvent(new AfterToolExecutionEvent(
+                        runtimeCtx,
+                        detail.toolCall.name(),
+                        detail.toolCall.id(),
+                        detail.toolCall.arguments(),
+                        detail.rawResult,
+                        detail.success(),
+                        detail.durationMs));
             }
         }
 
@@ -493,10 +547,10 @@ public class ToolCallExecutor {
     }
 
     /**
-     * 工具总数（{@code results} 列表长度即总数）。
+     * 工具总数（结果槽位数组长度即总数）。
      */
-    private int total(List<List<Message>> results) {
-        return results.size();
+    private int total(AtomicReference<List<Message>>[] resultSlots) {
+        return resultSlots.length;
     }
 
     /**
@@ -614,9 +668,12 @@ public class ToolCallExecutor {
         return collected;
     }
 
-    private void appendResultsInOrder(List<List<Message>> results, List<Message> messages) {
-        for (List<Message> result : results) {
-            messages.addAll(result);
+    private void appendResultsInOrder(AtomicReference<List<Message>>[] resultSlots, List<Message> messages) {
+        for (AtomicReference<List<Message>> slot : resultSlots) {
+            List<Message> result = slot.get();
+            if (result != null) {
+                messages.addAll(result);
+            }
         }
     }
 
@@ -755,9 +812,9 @@ public class ToolCallExecutor {
             Map<String, String> errorMap = new HashMap<>();
             errorMap.put("error", errorMessage);
             errorMap.put("tool", toolName);
-            return new ToolExecutionResult(objectMapper.writeValueAsString(errorMap));
+            return new ToolExecutionResult(objectMapper.writeValueAsString(errorMap), false);
         } catch (JsonProcessingException ex) {
-            return new ToolExecutionResult("{\"error\":\"" + errorMessage + "\"}");
+            return new ToolExecutionResult("{\"error\":\"" + errorMessage + "\"}", false);
         }
     }
 
@@ -810,9 +867,26 @@ public class ToolCallExecutor {
 
     // ==================== 内部记录 ====================
 
-    record ToolExecutionResult(String rawResult) {
+    /**
+     * 单个工具的执行结果。
+     *
+     * @param rawResult 原始结果文本（已按需做源头卸载）
+     * @param success   是否执行成功。工具抛异常被内部兜底为错误 JSON 时为 {@code false} ——
+     *                  调用方需要据此判断成败，不能只看出参文本。
+     */
+    record ToolExecutionResult(String rawResult, boolean success) {
     }
 
-    record ToolExecDetail(AssistantMessage.ToolCall toolCall, String rawResult, Exception error, long durationMs) {
+    /**
+     * 单个工具的执行明细。
+     *
+     * @param toolCall   对应的工具调用
+     * @param rawResult  原始结果文本
+     * @param success    是否执行成功（工具抛异常或超时为 false）
+     * @param error      异常信息（成功时为 null；工具内部失败时为 null 但 success=false）
+     * @param durationMs 耗时（毫秒）
+     */
+    record ToolExecDetail(AssistantMessage.ToolCall toolCall, String rawResult, boolean success,
+                          Exception error, long durationMs) {
     }
 }
