@@ -19,6 +19,7 @@ import com.agentx.ai.core.advisors.RequestLoggingAdvisor;
 import com.agentx.ai.core.agent.internal.AgentLoopExecutor;
 import com.agentx.ai.core.agent.internal.AgentTaskManager;
 import com.agentx.ai.core.agent.internal.SubAgentInterruptRegistry;
+import com.agentx.ai.core.agent.internal.ToolRetryPolicy;
 import com.agentx.ai.core.interrupt.PauseStateStore;
 import com.agentx.ai.core.interrupt.InMemoryPauseStateStore;
 import com.agentx.ai.core.interrupt.PauseReason;
@@ -112,6 +113,10 @@ public class ReactAgent {
      * 异步工具执行若无超时保护，工具卡死会导致 Agent 的 ReAct 循环永久阻塞。
      */
     private final long toolExecutionTimeoutMillis;
+    /**
+     * 工具失败重试策略（仅对显式声明幂等的工具生效）。
+     */
+    private final ToolRetryPolicy toolRetryPolicy;
     private final SandboxConfig sandboxConfig;
     private final SandboxManager sandboxManager;
     private final DeferredToolRegistry deferredToolRegistry;
@@ -183,6 +188,7 @@ public class ReactAgent {
         this.maxRetries = builder.maxRetries;
         this.contextPolicy = builder.contextPolicy;
         this.toolExecutionTimeoutMillis = builder.toolExecutionTimeoutMillis;
+        this.toolRetryPolicy = builder.toolRetryPolicy;
         this.sandboxConfig = builder.sandboxConfig;
         this.sandboxManager = buildSandboxManager(builder);
         this.traceStore = traceStore;
@@ -276,7 +282,8 @@ public class ReactAgent {
                 .offloadStore(offloadStore)
                 .toolResultEvictionChars(this.contextPolicy != null
                         ? this.contextPolicy.toolResultEvictionChars() : 0)
-                .toolExecutionTimeoutMillis(this.toolExecutionTimeoutMillis);
+                .toolExecutionTimeoutMillis(this.toolExecutionTimeoutMillis)
+                .toolRetryPolicy(this.toolRetryPolicy);
 
         // 上下文压缩（可选，按需引入 ContextCompactionHook）
         if (this.contextPolicy != null) {
@@ -681,6 +688,8 @@ public class ReactAgent {
         private ContextPolicy contextPolicy;
         /** 工具执行超时阈值（毫秒），0 = 禁用超时保护 */
         private long toolExecutionTimeoutMillis = 0L;
+        /** 工具失败重试策略，默认不重试 */
+        private ToolRetryPolicy toolRetryPolicy = ToolRetryPolicy.DISABLED;
         private SandboxConfig sandboxConfig;
         private DeferredToolRegistry deferredToolRegistry;
         private boolean enableTrace = true;
@@ -987,6 +996,28 @@ public class ReactAgent {
          */
         public Builder toolExecutionTimeoutMillis(long timeoutMillis) {
             this.toolExecutionTimeoutMillis = timeoutMillis;
+            return this;
+        }
+
+        /**
+         * 配置工具失败重试策略。
+         *
+         * <p><b>默认不重试</b>：框架无从得知某个业务工具是否幂等，
+         * 贸然默认开启可能造成重复副作用（文件写两次、命令执行两次）。
+         * 需要时显式开启，并只把<b>确实幂等</b>的工具加入名单。</p>
+         *
+         * <p>示例：</p>
+         * <pre>{@code
+         * .toolRetryPolicy(ToolRetryPolicy.builder()
+         *         .maxRetries(3)
+         *         .idempotentTool("my_search_tool")
+         *         .build())
+         * }</pre>
+         *
+         * @param policy 重试策略，null 表示禁用重试
+         */
+        public Builder toolRetryPolicy(ToolRetryPolicy policy) {
+            this.toolRetryPolicy = policy != null ? policy : ToolRetryPolicy.DISABLED;
             return this;
         }
 

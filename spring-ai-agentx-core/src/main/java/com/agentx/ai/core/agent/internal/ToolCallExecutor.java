@@ -88,6 +88,11 @@ public class ToolCallExecutor {
      */
     private final long toolExecutionTimeoutMillis;
 
+    /**
+     * 工具失败重试策略（仅对显式声明幂等的工具生效）。
+     */
+    private final ToolRetryPolicy retryPolicy;
+
     public ToolCallExecutor(Map<String, ToolCallback> toolMap, ObjectMapper objectMapper,
                             String askUserToolName, HookManager hookManager,
                             OffloadStore offloadStore, int toolResultEvictionChars) {
@@ -99,6 +104,14 @@ public class ToolCallExecutor {
                             String askUserToolName, HookManager hookManager,
                             OffloadStore offloadStore, int toolResultEvictionChars,
                             long toolExecutionTimeoutMillis) {
+        this(toolMap, objectMapper, askUserToolName, hookManager, offloadStore,
+                toolResultEvictionChars, toolExecutionTimeoutMillis, ToolRetryPolicy.DISABLED);
+    }
+
+    public ToolCallExecutor(Map<String, ToolCallback> toolMap, ObjectMapper objectMapper,
+                            String askUserToolName, HookManager hookManager,
+                            OffloadStore offloadStore, int toolResultEvictionChars,
+                            long toolExecutionTimeoutMillis, ToolRetryPolicy retryPolicy) {
         this.toolMap = toolMap;
         this.objectMapper = objectMapper;
         this.askUserToolName = askUserToolName;
@@ -106,6 +119,14 @@ public class ToolCallExecutor {
         this.offloadStore = offloadStore;
         this.toolResultEvictionChars = toolResultEvictionChars;
         this.toolExecutionTimeoutMillis = toolExecutionTimeoutMillis;
+        this.retryPolicy = retryPolicy != null ? retryPolicy : ToolRetryPolicy.DISABLED;
+    }
+
+    /**
+     * 当前生效的重试策略。
+     */
+    public ToolRetryPolicy retryPolicy() {
+        return retryPolicy;
     }
 
     /**
@@ -162,28 +183,50 @@ public class ToolCallExecutor {
 
         log.debug("Executing tool: {} with args: {}", toolName, argsJson);
 
-        Object result;
         String effectiveArgs = argsJson;
-        try {
-            ToolContext toolContext = buildToolContext(params, sink, runtimeCtx, toolCall.id(), childSnapshot);
+        ToolContext toolContext = buildToolContext(params, sink, runtimeCtx, toolCall.id(), childSnapshot);
 
-            if (runtimeCtx != null && !hookManager.isEmpty()) {
-                BeforeToolExecutionEvent event = new BeforeToolExecutionEvent(
-                        runtimeCtx, toolName, toolCall.id(), argsJson, toolContext);
-                BeforeToolExecutionEvent processed = hookManager.fireEvent(event);
-                effectiveArgs = processed.getArguments();
-                toolContext = processed.getToolContext();
+        if (runtimeCtx != null && !hookManager.isEmpty()) {
+            BeforeToolExecutionEvent event = new BeforeToolExecutionEvent(
+                    runtimeCtx, toolName, toolCall.id(), argsJson, toolContext);
+            BeforeToolExecutionEvent processed = hookManager.fireEvent(event);
+            effectiveArgs = processed.getArguments();
+            toolContext = processed.getToolContext();
+        }
+
+        // Hook 处理后、工具执行前发射 ToolStart（携带 post-hook 入参，与工具真实执行一致）
+        if (sink != null) {
+            sink.tryEmitNext(new AgentStreamEvent.ToolStart(toolName, toolCall.id(), effectiveArgs));
+        }
+
+        // 幂等工具的失败重试（指数退避）。非幂等工具的 maxRetries 视为 0 —— 重复执行会产生副作用。
+        int maxAttempts = retryPolicy.isRetryable(toolName) ? retryPolicy.maxRetries() + 1 : 1;
+        Exception lastError = null;
+        Object result = null;
+
+        for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+            try {
+                result = callback.call(effectiveArgs, toolContext);
+                lastError = null;
+                break;
+            } catch (Exception e) {
+                lastError = e;
+                if (attempt < maxAttempts) {
+                    long backoff = retryPolicy.backoffMillis(attempt);
+                    log.warn("[ToolRetry] Tool '{}' failed (attempt {}/{}), retrying in {} ms: {}",
+                            toolName, attempt, maxAttempts, backoff, e.getMessage());
+                    if (backoff > 0 && !sleepQuietly(backoff)) {
+                        // 等待被中断 —— 不再重试，直接以当前错误收场
+                        break;
+                    }
+                } else {
+                    log.error("Tool '{}' execution failed: {}", toolName, e.getMessage(), e);
+                }
             }
+        }
 
-            // Hook 处理后、工具执行前发射 ToolStart（携带 post-hook 入参，与工具真实执行一致）
-            if (sink != null) {
-                sink.tryEmitNext(new AgentStreamEvent.ToolStart(toolName, toolCall.id(), effectiveArgs));
-            }
-
-            result = callback.call(effectiveArgs, toolContext);
-        } catch (Exception e) {
-            log.error("Tool '{}' execution failed: {}", toolName, e.getMessage(), e);
-            String hint = buildErrorHint(toolName, e);
+        if (lastError != null) {
+            String hint = buildErrorHint(toolName, lastError);
             traceToolSpan(runtimeCtx, toolCall, effectiveArgs, null, false,
                     System.currentTimeMillis() - toolStart, hint);
             return errorResult(toolName, hint);
@@ -199,6 +242,19 @@ public class ToolCallExecutor {
         // 超长工具结果源头卸载：offload 全文，上下文只留首尾预览 + context_reload 提示（trace 已记录完整结果）
         String contextResult = evictIfNeeded(toolName, toolCall.id(), rawResult, params, runtimeCtx);
         return new ToolExecutionResult(contextResult, true);
+    }
+
+    /**
+     * 退避等待。中断时返回 {@code false}（表示等待被打断，调用方应停止重试）。
+     */
+    private boolean sleepQuietly(long millis) {
+        try {
+            Thread.sleep(millis);
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     /**

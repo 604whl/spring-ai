@@ -168,7 +168,7 @@ public class AgentLoopExecutor {
         // 工具调用执行器
         this.toolCallExecutor = new ToolCallExecutor(toolMap, new ObjectMapper(),
                 builder.askUserToolName, hookManager, builder.offloadStore, builder.toolResultEvictionChars,
-                builder.toolExecutionTimeoutMillis);
+                builder.toolExecutionTimeoutMillis, builder.toolRetryPolicy);
     }
 
     public static Builder builder() {
@@ -203,6 +203,8 @@ public class AgentLoopExecutor {
         private int toolResultEvictionChars;
         /** 工具执行超时阈值（毫秒），0 = 禁用 */
         private long toolExecutionTimeoutMillis = 0L;
+        /** 工具失败重试策略，默认不重试 */
+        private ToolRetryPolicy toolRetryPolicy = ToolRetryPolicy.DISABLED;
 
         public Builder chatClient(ChatClient v) {
             this.chatClient = v;
@@ -269,6 +271,14 @@ public class AgentLoopExecutor {
          */
         public Builder toolExecutionTimeoutMillis(long v) {
             this.toolExecutionTimeoutMillis = v;
+            return this;
+        }
+
+        /**
+         * 工具失败重试策略。仅对策略中声明为幂等的工具生效。
+         */
+        public Builder toolRetryPolicy(ToolRetryPolicy v) {
+            this.toolRetryPolicy = v != null ? v : ToolRetryPolicy.DISABLED;
             return this;
         }
 
