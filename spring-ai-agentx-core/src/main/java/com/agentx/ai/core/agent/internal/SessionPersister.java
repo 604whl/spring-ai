@@ -11,6 +11,8 @@ import com.agentx.ai.core.model.RunnableParams;
 import com.agentx.ai.core.model.TimedMessage;
 import com.agentx.ai.core.stage.AgentRuntimeContext;
 import com.agentx.ai.core.trace.TraceManager;
+import com.agentx.ai.core.trace.TraceSamplingPolicy;
+import com.agentx.ai.core.trace.TraceSanitizer;
 import com.agentx.ai.core.trace.TraceStore;
 import com.baomidou.mybatisplus.core.toolkit.IdWorker;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -50,6 +52,10 @@ public class SessionPersister {
     private final String agentKey;
     private final String parentSessionId;
     private final String parentToolCallId;
+    /** Trace 脱敏器。 */
+    private final TraceSanitizer traceSanitizer;
+    /** Trace 采样策略。 */
+    private final TraceSamplingPolicy traceSamplingPolicy;
 
     public SessionPersister(boolean enableSession, boolean enableTrace,
                             ConversationStore conversationStore,
@@ -59,6 +65,20 @@ public class SessionPersister {
                             MemoryPersistor memoryPersistor,
                             String agentKey,
                             String parentSessionId, String parentToolCallId) {
+        this(enableSession, enableTrace, conversationStore, sessionMessageStore, traceStore, stateStore,
+                memoryPersistor, agentKey, parentSessionId, parentToolCallId,
+                TraceSanitizer.DISABLED, TraceSamplingPolicy.ALL);
+    }
+
+    public SessionPersister(boolean enableSession, boolean enableTrace,
+                            ConversationStore conversationStore,
+                            SessionMessageStore sessionMessageStore,
+                            TraceStore traceStore,
+                            PauseStateStore stateStore,
+                            MemoryPersistor memoryPersistor,
+                            String agentKey,
+                            String parentSessionId, String parentToolCallId,
+                            TraceSanitizer traceSanitizer, TraceSamplingPolicy traceSamplingPolicy) {
         this.enableSession = enableSession;
         this.enableTrace = enableTrace;
         this.conversationStore = conversationStore;
@@ -69,6 +89,16 @@ public class SessionPersister {
         this.agentKey = agentKey != null ? agentKey : "master";
         this.parentSessionId = parentSessionId;
         this.parentToolCallId = parentToolCallId;
+        this.traceSanitizer = traceSanitizer != null ? traceSanitizer : TraceSanitizer.DISABLED;
+        this.traceSamplingPolicy = traceSamplingPolicy != null ? traceSamplingPolicy : TraceSamplingPolicy.ALL;
+    }
+
+    /**
+     * 创建 TraceManager（统一带上脱敏与采样策略）。
+     */
+    private TraceManager newTraceManager(long sessionId, String conversationId, String userId) {
+        return new TraceManager(traceStore, sessionId, conversationId, userId,
+                agentKey, parentToolCallId, traceSanitizer, traceSamplingPolicy);
     }
 
     /** 是否 master 分区（只有 master 写 conversation 行、触发长期记忆）。 */
@@ -99,8 +129,7 @@ public class SessionPersister {
         }
 
         if (traceStore == null || !enableTrace || conversationId == null) return;
-        execCtx.setTraceManager(new TraceManager(traceStore, sessionId, conversationId, userId,
-                agentKey, parentToolCallId));
+        execCtx.setTraceManager(newTraceManager(sessionId, conversationId, userId));
     }
 
     /**
@@ -123,8 +152,7 @@ public class SessionPersister {
                 conversationStore.saveStart(conversationId, newSessionId, userId, resumeQuery);
             }
             if (traceStore != null && enableTrace && conversationId != null) {
-                execCtx.setTraceManager(new TraceManager(traceStore, newSessionId, conversationId, userId,
-                        agentKey, parentToolCallId));
+                execCtx.setTraceManager(newTraceManager(newSessionId, conversationId, userId));
             }
             return resumeQuery;
         }
@@ -134,8 +162,7 @@ public class SessionPersister {
             RunnableParams params = state.getParams();
             String conversationId = params != null ? params.getConversationId() : null;
             String userId = params != null ? params.getUserId() : null;
-            execCtx.setTraceManager(new TraceManager(traceStore, state.getSessionId(), conversationId, userId,
-                    agentKey, parentToolCallId));
+            execCtx.setTraceManager(newTraceManager(state.getSessionId(), conversationId, userId));
         }
         return state.getQuery();
     }

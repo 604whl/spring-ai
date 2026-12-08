@@ -43,6 +43,8 @@ import com.agentx.ai.core.sandbox.snapshot.SnapshotMetadataStore;
 import com.agentx.ai.core.sandbox.snapshot.SnapshotStorage;
 import com.agentx.ai.core.tools.AskUserTool;
 import com.agentx.ai.core.tools.ContextReloadTool;
+import com.agentx.ai.core.trace.TraceSamplingPolicy;
+import com.agentx.ai.core.trace.TraceSanitizer;
 import com.agentx.ai.core.trace.TraceStore;
 import com.agentx.ai.core.tools.SubAgentTool;
 import com.agentx.ai.core.utils.ToolMergeUtil;
@@ -117,6 +119,14 @@ public class ReactAgent {
      * 工具失败重试策略（仅对显式声明幂等的工具生效）。
      */
     private final ToolRetryPolicy toolRetryPolicy;
+    /**
+     * Trace 脱敏器（对工具入参/结果、LLM 输入输出生效）。
+     */
+    private final TraceSanitizer traceSanitizer;
+    /**
+     * Trace 采样策略（决定 span 是否落库）。
+     */
+    private final TraceSamplingPolicy traceSamplingPolicy;
     private final SandboxConfig sandboxConfig;
     private final SandboxManager sandboxManager;
     private final DeferredToolRegistry deferredToolRegistry;
@@ -189,6 +199,8 @@ public class ReactAgent {
         this.contextPolicy = builder.contextPolicy;
         this.toolExecutionTimeoutMillis = builder.toolExecutionTimeoutMillis;
         this.toolRetryPolicy = builder.toolRetryPolicy;
+        this.traceSanitizer = builder.traceSanitizer;
+        this.traceSamplingPolicy = builder.traceSamplingPolicy;
         this.sandboxConfig = builder.sandboxConfig;
         this.sandboxManager = buildSandboxManager(builder);
         this.traceStore = traceStore;
@@ -283,7 +295,9 @@ public class ReactAgent {
                 .toolResultEvictionChars(this.contextPolicy != null
                         ? this.contextPolicy.toolResultEvictionChars() : 0)
                 .toolExecutionTimeoutMillis(this.toolExecutionTimeoutMillis)
-                .toolRetryPolicy(this.toolRetryPolicy);
+                .toolRetryPolicy(this.toolRetryPolicy)
+                .traceSanitizer(this.traceSanitizer)
+                .traceSamplingPolicy(this.traceSamplingPolicy);
 
         // 上下文压缩（可选，按需引入 ContextCompactionHook）
         if (this.contextPolicy != null) {
@@ -690,6 +704,10 @@ public class ReactAgent {
         private long toolExecutionTimeoutMillis = 0L;
         /** 工具失败重试策略，默认不重试 */
         private ToolRetryPolicy toolRetryPolicy = ToolRetryPolicy.DISABLED;
+        /** Trace 脱敏器，默认不脱敏 */
+        private TraceSanitizer traceSanitizer = TraceSanitizer.DISABLED;
+        /** Trace 采样策略，默认全量采样 */
+        private TraceSamplingPolicy traceSamplingPolicy = TraceSamplingPolicy.ALL;
         private SandboxConfig sandboxConfig;
         private DeferredToolRegistry deferredToolRegistry;
         private boolean enableTrace = true;
@@ -1018,6 +1036,41 @@ public class ReactAgent {
          */
         public Builder toolRetryPolicy(ToolRetryPolicy policy) {
             this.toolRetryPolicy = policy != null ? policy : ToolRetryPolicy.DISABLED;
+            return this;
+        }
+
+        /**
+         * 配置 Trace 脱敏器。
+         *
+         * <p>trace 表会把工具入参、工具结果、LLM 输入输出<b>原样</b>写入，
+         * 其中常含口令、身份证号、API Key 等敏感数据。开启脱敏后，
+         * 这些内容在落库前会被掩码替换。</p>
+         *
+         * <p><b>默认不脱敏</b>：脱敏会改变审计原文，影响「还原现场」能力。
+         * 是否开启应由使用者在知情后决定。</p>
+         *
+         * <p>示例：{@code .traceSanitizer(new TraceSanitizer.Default())}</p>
+         *
+         * @param sanitizer 脱敏器，null 表示不脱敏
+         */
+        public Builder traceSanitizer(TraceSanitizer sanitizer) {
+            this.traceSanitizer = sanitizer != null ? sanitizer : TraceSanitizer.DISABLED;
+            return this;
+        }
+
+        /**
+         * 配置 Trace 采样策略。
+         *
+         * <p><b>默认全量采样</b>：采样是有损的，不能默认开启 ——
+         * 否则使用者会突然发现「昨天还能查到的 trace 现在查不到了」。
+         * 失败 span 默认永不丢弃，它们是排查线上问题的唯一线索。</p>
+         *
+         * <p>示例：{@code .traceSamplingPolicy(TraceSamplingPolicy.builder().rate(0.1).build())}</p>
+         *
+         * @param policy 采样策略，null 表示全量采样
+         */
+        public Builder traceSamplingPolicy(TraceSamplingPolicy policy) {
+            this.traceSamplingPolicy = policy != null ? policy : TraceSamplingPolicy.ALL;
             return this;
         }
 

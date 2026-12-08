@@ -1,5 +1,8 @@
 package com.agentx.ai.core.trace;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.time.LocalDateTime;
 
 /**
@@ -8,9 +11,14 @@ import java.time.LocalDateTime;
  *
  * <p>created_at 统一在管理器侧捕获事件发生时刻，与实际入库时刻解耦。
  *
+ * <p><b>脱敏与采样</b>：所有 span 的写入都经过本类，因此脱敏与采样只需在此处
+ * 实现一次 —— 覆盖 LLM / TOOL / COMPACT 三类 span，且未来新增 span 类型不会漏掉。</p>
+ *
  * @author bigchui
  */
 public class TraceManager {
+
+    private static final Logger log = LoggerFactory.getLogger(TraceManager.class);
 
     private final TraceStore traceStore;
     private final long sessionId;
@@ -18,15 +26,85 @@ public class TraceManager {
     private final String userId;
     private final String agentKey;
     private final String parentToolCallId;
+    /** 脱敏器（对工具入参/结果、LLM 输入输出生效）。 */
+    private final TraceSanitizer sanitizer;
+    /** 采样策略（决定 span 是否落库）。 */
+    private final TraceSamplingPolicy samplingPolicy;
+    /** 本次调用被采样丢弃的 span 数（由本 TraceManager 实例独占计数）。 */
+    private final java.util.concurrent.atomic.AtomicLong skippedSpanCount =
+            new java.util.concurrent.atomic.AtomicLong(0);
 
     public TraceManager(TraceStore traceStore, long sessionId, String conversationId, String userId,
                         String agentKey, String parentToolCallId) {
+        this(traceStore, sessionId, conversationId, userId, agentKey, parentToolCallId,
+                TraceSanitizer.DISABLED, TraceSamplingPolicy.ALL);
+    }
+
+    public TraceManager(TraceStore traceStore, long sessionId, String conversationId, String userId,
+                        String agentKey, String parentToolCallId,
+                        TraceSanitizer sanitizer, TraceSamplingPolicy samplingPolicy) {
         this.traceStore = traceStore;
         this.sessionId = sessionId;
         this.conversationId = conversationId;
         this.userId = userId;
         this.agentKey = agentKey;
         this.parentToolCallId = parentToolCallId;
+        this.sanitizer = sanitizer != null ? sanitizer : TraceSanitizer.DISABLED;
+        this.samplingPolicy = samplingPolicy != null ? samplingPolicy : TraceSamplingPolicy.ALL;
+    }
+
+    /**
+     * 当前生效的脱敏器。
+     */
+    public TraceSanitizer sanitizer() {
+        return sanitizer;
+    }
+
+    /**
+     * 当前生效的采样策略。
+     */
+    public TraceSamplingPolicy samplingPolicy() {
+        return samplingPolicy;
+    }
+
+    /**
+     * 脱敏一段文本。脱敏器未启用时原样返回。
+     */
+    private String sanitize(String value) {
+        if (value == null) {
+            return null;
+        }
+        try {
+            return sanitizer.sanitize(value);
+        } catch (Exception e) {
+            // 脱敏失败不能影响主流程 —— 但也不能把原文写回去（那等于没脱敏）
+            log.warn("[TraceManager] Sanitize failed, writing masked placeholder: {}", e.getMessage());
+            return "[sanitize-failed]";
+        }
+    }
+
+    /**
+     * 采样判定。命中则写入，否则跳过（失败 span 的处理由采样策略决定）。
+     */
+    private boolean sample(boolean success) {
+        try {
+            boolean sampled = samplingPolicy.shouldSample(success, conversationId);
+            if (!sampled) {
+                skippedSpanCount.incrementAndGet();
+            }
+            return sampled;
+        } catch (Exception e) {
+            // 采样异常不能丢 trace —— 保守地记录
+            log.warn("[TraceManager] Sampling check failed, recording span: {}", e.getMessage());
+            return true;
+        }
+    }
+
+    /**
+     * 本次调用因采样被丢弃的 span 数。
+     */
+    public long skippedSpanCount() {
+        return skippedSpanCount.get();
     }
 
     public long getSessionId() {
@@ -53,8 +131,11 @@ public class TraceManager {
      */
     public void trace(int round, String inputData, String outputData, String think,
                       int promptTokens, int completionTokens, long durationMs, Long compactId) {
+        if (!sample(true)) {
+            return;
+        }
         traceStore.save(sessionId, conversationId, userId, agentKey, parentToolCallId, round,
-                inputData, outputData, think,
+                sanitize(inputData), sanitize(outputData), sanitize(think),
                 promptTokens, completionTokens, durationMs, true, null,
                 spanStartTime(durationMs), compactId);
     }
@@ -63,9 +144,12 @@ public class TraceManager {
      * 记录一次失败的 LLM 调用 trace。
      */
     public void traceError(int round, String inputData, long durationMs, String errorMessage) {
+        if (!sample(false)) {
+            return;
+        }
         traceStore.save(sessionId, conversationId, userId, agentKey, parentToolCallId, round,
-                inputData, null, null,
-                0, 0, durationMs, false, errorMessage,
+                sanitize(inputData), null, null,
+                0, 0, durationMs, false, sanitize(errorMessage),
                 spanStartTime(durationMs), null);
     }
 
@@ -84,9 +168,12 @@ public class TraceManager {
     public void traceTool(int round, String toolName, String toolCallId,
                           String arguments, String result,
                           boolean success, long durationMs, String errorMessage) {
+        if (!sample(success)) {
+            return;
+        }
         traceStore.saveTool(sessionId, conversationId, userId, agentKey, parentToolCallId, round,
-                toolName, toolCallId, arguments, result,
-                success, durationMs, errorMessage,
+                toolName, toolCallId, sanitize(arguments), sanitize(result),
+                success, durationMs, sanitize(errorMessage),
                 spanStartTime(durationMs));
     }
 
@@ -99,8 +186,11 @@ public class TraceManager {
      * @param durationMs  压缩耗时（毫秒）
      */
     public long traceCompaction(int round, String strategy, String summaryJson, long durationMs) {
+        if (!sample(true)) {
+            return 0L;
+        }
         return traceStore.saveCompaction(sessionId, conversationId, userId, agentKey, parentToolCallId, round,
-                strategy, summaryJson, durationMs,
+                strategy, sanitize(summaryJson), durationMs,
                 spanStartTime(durationMs));
     }
 
@@ -125,8 +215,12 @@ public class TraceManager {
      */
     public void traceCompactionSkipped(int round, String strategy, String reason, String detailJson,
                                        long durationMs) {
+        // 压缩未发生（含全部失败）属于异常信号，按失败处理 —— 永不因采样而丢弃
+        if (!sample(false)) {
+            return;
+        }
         traceStore.saveCompactionSkipped(sessionId, conversationId, userId, agentKey, parentToolCallId, round,
-                strategy, reason, detailJson, durationMs,
+                strategy, sanitize(reason), sanitize(detailJson), durationMs,
                 spanStartTime(durationMs));
     }
 }

@@ -34,6 +34,8 @@ import com.agentx.ai.core.tools.toolsearch.DeferredToolRegistry;
 import io.micrometer.observation.ObservationRegistry;
 import com.agentx.ai.core.memory.util.MemoryInjector;
 import com.agentx.ai.core.memory.util.MemoryPersistor;
+import com.agentx.ai.core.trace.TraceSamplingPolicy;
+import com.agentx.ai.core.trace.TraceSanitizer;
 import com.agentx.ai.core.trace.TraceStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -156,7 +158,8 @@ public class AgentLoopExecutor {
                 builder.conversationStore, builder.sessionMessageStore,
                 builder.traceStore, builder.stateStore, memoryPersistor,
                 builder.agentKey,
-                builder.parentSessionId, builder.parentToolCallId);
+                builder.parentSessionId, builder.parentToolCallId,
+                builder.traceSanitizer, builder.traceSamplingPolicy);
 
         // 消息构建器
         boolean hasTodoWrite = map.containsKey("TodoWrite");
@@ -205,6 +208,10 @@ public class AgentLoopExecutor {
         private long toolExecutionTimeoutMillis = 0L;
         /** 工具失败重试策略，默认不重试 */
         private ToolRetryPolicy toolRetryPolicy = ToolRetryPolicy.DISABLED;
+        /** Trace 脱敏器，默认不脱敏 */
+        private TraceSanitizer traceSanitizer = TraceSanitizer.DISABLED;
+        /** Trace 采样策略，默认全量采样 */
+        private TraceSamplingPolicy traceSamplingPolicy = TraceSamplingPolicy.ALL;
 
         public Builder chatClient(ChatClient v) {
             this.chatClient = v;
@@ -279,6 +286,22 @@ public class AgentLoopExecutor {
          */
         public Builder toolRetryPolicy(ToolRetryPolicy v) {
             this.toolRetryPolicy = v != null ? v : ToolRetryPolicy.DISABLED;
+            return this;
+        }
+
+        /**
+         * Trace 脱敏器。对工具入参/结果、LLM 输入输出生效。
+         */
+        public Builder traceSanitizer(TraceSanitizer v) {
+            this.traceSanitizer = v != null ? v : TraceSanitizer.DISABLED;
+            return this;
+        }
+
+        /**
+         * Trace 采样策略。决定 span 是否落库（失败 span 默认永不丢弃）。
+         */
+        public Builder traceSamplingPolicy(TraceSamplingPolicy v) {
+            this.traceSamplingPolicy = v != null ? v : TraceSamplingPolicy.ALL;
             return this;
         }
 
