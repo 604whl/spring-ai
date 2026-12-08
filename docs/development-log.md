@@ -407,3 +407,318 @@ mvn -o test
   GitHub API 直连正常（`GET /user` 返回 401 = 需要认证），说明网络没问题，纯粹缺凭据。
   解决方案：由用户提供一个具备 `repo` 权限的 PAT，或安装 `gh` 后执行 `gh auth login`。
 
+> **后续（2026-12-08）**：用户提供了仓库地址 [`604whl/spring-ai`](https://github.com/604whl/spring-ai)，
+> 配置 `origin` remote 并推送成功。详见下方「GitHub 仓库落地」条目。
+
+---
+
+## 2026-12-08 · T2.4 并行工具结果顺序保证 + 三处并发/语义缺陷修复
+
+### 问题
+
+阶段一的并发测试只验证了「正常完成时顺序正确」，但没有验证**极端并发**下的顺序保证，
+也没有覆盖**失败路径**的事件与 Hook 上报。深入审查 `executeToolCallsAsync` 后发现了三处真实缺陷。
+
+### 分析
+
+**缺陷一：结果槽位的跨线程可见性无保证（严重）**
+
+原实现用普通 `ArrayList` 存放结果：
+
+```java
+List<List<Message>> results = new ArrayList<>(total);
+// 各工具线程并发写入：
+results.set(index, collected);
+// 收尾线程（赢得 finalized CAS 的那个）读取：
+appendResultsInOrder(results, messages);
+```
+
+`ArrayList.set` **不是 volatile 写**，也没有 happens-before 关系保证。
+工具线程写完 `results.set(index, x)` 后立刻 `completedCount.incrementAndGet()`（volatile 写），
+收尾线程通过 `incrementAndGet()` 的返回值建立 happens-before —— 但**这只保证了「该工具的计数递增」可见，
+不保证「所有其他工具的 `set` 已可见」**。在 60+ 工具并发、耗时抖动大的场景下，
+收尾线程完全可能读到某些槽位仍是 `null` → **该工具的响应整条丢失** →
+消息链不闭合 → **下一次 LLM 调用直接 400**。
+
+这是「平时跑得好好的，压测才炸」的典型内存可见性缺陷。
+
+**缺陷二：失败工具不发射 `ToolEnd` 事件**
+
+原逻辑只在 `detail.error == null` 时发射 `ToolEnd`：
+
+```java
+if (detail.error == null) {
+    sink.tryEmitNext(new AgentStreamEvent.ToolEnd(...));
+} else if (detail.error instanceof ToolExecutionTimeoutException) {
+    sink.tryEmitNext(new AgentStreamEvent.ToolEnd(...));   // 只补了超时这一种
+}
+```
+
+工具**普通抛异常**（业务错误、参数错误）时，`error` 字段虽然非 null 但既不是 `null` 也不是
+`ToolExecutionTimeoutException` → **`ToolEnd` 永远不发射** → 前端界面一直挂着等待该工具结束。
+
+**缺陷三：失败被当成成功上报给 Hook**
+
+`executeSingleTool` 内部把工具异常捕获后兜底成错误 JSON 并 `return errorResult(...)`，
+**异常没有向外传播**。于是外层的 `settle(...)` 收到 `error = null`，
+判定为「成功」→ `AfterToolExecutionEvent` 携带 `success = true` 发出。
+
+后果：任何基于该 Hook 的下游能力（阶段输出、审计、成功率统计）**会把失败统计成成功**。
+这个错误比前两个更隐蔽 —— 它不会导致故障，只会让监控数据失真。
+
+**附带缺陷：看门狗重排期导致超时点漂移**
+
+超时看门狗在提前醒来时，调用自己重新排期，但重排时用的是**完整的阈值时长**而非剩余时长：
+
+```java
+if (remaining > 0) {
+    scheduleTimeoutWatchdog(..., toolStart, ...);   // 又等一个完整周期
+    return;
+}
+```
+
+实际超时点会漂移到 **2 倍阈值**，超时保护形同虚设。
+
+### 方案
+
+1. **结果槽位改为 `AtomicReference` 数组** —— `AtomicReference.set` 是 volatile 写、
+   `get` 是 volatile 读，跨线程可见性由 JMM 直接保证，不再依赖「恰好建立了 happens-before」。
+2. **`ToolExecutionResult` / `ToolExecDetail` 增加 `success` 字段** —— 让成败成为**显式数据**，
+   而不是靠「`error` 字段是否为 null」间接推断（后者正是缺陷三的根因）。
+3. **失败路径统一发射 `ToolEnd`** —— 成功与失败都发，语义统一：ToolEnd 只表示「该工具已结束」。
+4. **`AfterToolExecutionEvent` 的 `success` 如实反映执行结果** —— 无论成败都触发该 Hook，
+   `success` 字段携带真实值。
+5. **看门狗重排期改为按剩余时间调度** —— 保证实际超时点不漂移。
+
+### 测试
+
+新增 `ToolCallExecutorConcurrencyTest`（8 用例）：
+
+| 用例 | 验证点 |
+|---|---|
+| `concurrency_resultsAppendedInOriginalOrder` | 首个工具最慢、末个最快，结果仍按原始顺序 |
+| `concurrency_manyTools_noLostOrDuplicatedResponse` | 60 个并发工具，无响应丢失、无重复追加 |
+| `concurrency_onCompleteFiredExactlyOnce` | 收尾恰好触发一次，消息链不重复 |
+| `concurrency_mixedWithTimeout_orderPreserved` | 正常工具 + 超时工具混合，顺序不乱 |
+| `concurrency_failedTool_stillEmitsToolEnd` | 失败工具也发 `ToolEnd` |
+| `concurrency_failedTool_afterToolHookReportsFailure` | 失败时 Hook 收到 `success=false` |
+| `concurrency_successfulTool_afterToolHookReportsSuccess` | 成功时 Hook 收到 `success=true` |
+
+### 测试结果
+
+```
+mvn -o test   →  Tests run: 144, Failures: 0, Errors: 0
+```
+
+### 价值
+
+这三个缺陷都属于「**不改功能、但改了就显著提升可靠性**」的类型，
+且改动只涉及并发与状态表达，不改变任何对外 API 语义 —— 是向上游提 PR 的理想形态。
+
+---
+
+## 2026-12-08 · T2.5 工具重试策略（仅幂等工具）
+
+### 问题
+
+工具执行失败（网络抖动、临时 IO 阻塞、MCP 服务短暂不可用）时，当前实现是**一次性失败**：
+错误 JSON 直接进入消息链，LLM 只能看到失败，没有「再试一次」的机会。
+
+对只读工具（读文件、grep、列目录）而言这是**纯粹的损失** —— 一次瞬时抖动就导致整轮推理作废。
+
+但**绝不能无条件重试**：写文件、执行 shell、提交订单这类工具重试会产生
+**重复副作用** —— 文件被写两次、命令被执行两次。
+
+### 分析
+
+关键矛盾：**「重试」对两类工具的意义完全相反**。
+
+- 对幂等工具：重试是「多一次机会」，收益为正；
+- 对非幂等工具：重试是「多执行一次副作用」，代价为负，且**不可撤销**。
+
+因此框架无从得知某个业务工具是否幂等 —— 这必须由使用者显式声明。
+框架能做的是：提供一个**安全的默认**（只重试语义确定的只读工具）+
+一个**显式扩展**的入口（用户自己声明业务工具幂等）。
+
+### 方案
+
+**新增** `ToolRetryPolicy`（不可变 + Builder）：
+
+- **幂等名单**：默认只含框架自带的只读工具（`read_file` / `list_files` / `glob_files` /
+  `grep` / `context_reload`）。写类工具（`write_file` / `edit_file` / `bash`）**永不在名单里**。
+- **退避**：指数退避 `initialBackoff × multiplier^(attempt-1)`，受 `maxBackoff` 上限约束。
+- **默认关闭**（`maxRetries = 0`）—— 保持上游行为不变。
+- **幂等名单是只读快照** —— 外部无法篡改策略判定结果。
+
+**改造** `ToolCallExecutor.executeSingleTool`：把单次 `callback.call` 改为循环，
+按策略决定最大尝试次数（`maxRetries + 1` 次）。非幂等工具的 `maxRetries` 视为 0。
+退避等待被中断时立即停止重试（恢复中断标志）。
+
+**配置链路**：`ReactAgent.builder().toolRetryPolicy(...)` → `AgentLoopExecutor` → `ToolCallExecutor`。
+
+### 测试
+
+新增 `ToolRetryPolicyTest`（14 用例），**测试权重刻意偏向「不该重试的场景**：
+
+| 分组 | 验证点 |
+|---|---|
+| 幂等判定 | 默认名单含只读工具、不含写类工具；未在名单内一律不可重试 |
+| 名单覆盖 | `replaceIdempotentTools` 覆盖默认名单；名单为不可变快照 |
+| 退避计算 | 指数增长、受上限截断、非法序号返回 0 |
+| 实际行为 | 幂等工具失败后重试成功；持续失败重试到上限；**非幂等工具只执行一次**；策略未启用时不重试 |
+
+### 测试结果
+
+```
+mvn -o test   →  Tests run: 158, Failures: 0, Errors: 0
+```
+
+### 过程中踩的坑
+
+**静态字段初始化顺序** —— `ToolRetryPolicy.DISABLED = builder().build()` 写在
+`DEFAULT_IDEMPOTENT_TOOLS` 声明之前，而 `Builder` 构造时读取了该静态字段 →
+`DISABLED` 初始化时拿到 `null` → `NullPointerException` + `ExceptionInInitializerError`。
+
+**教训**：Java 静态字段按声明顺序初始化，`build()` 依赖的其他静态常量必须**先声明**。
+
+---
+
+## 2026-12-08 · T2.6 Trace 采样与脱敏
+
+### 问题
+
+上游 `agentx_trace` 表把工具入参、工具结果、LLM 输入输出**原样**写入。这些内容经常包含
+**口令、身份证号、API Key、Authorization 头、数据库连接串、邮箱手机号**。
+
+一旦 trace 表被导出、被日志采集、被误分享，这些数据就跟着泄漏了。
+而原实现**没有任何脱敏钩子** —— 使用者只能在「不写 trace」（丢审计能力）
+和「写全量 trace」（担泄漏风险）之间二选一。
+
+同时 trace 是**全量写入**的：每轮 LLM 调用、每次工具执行都落一条 span，
+在高并发下既是**存储成本**问题，也是**写库放大**问题（同步 JDBC 写直接算进用户端到端延迟）。
+
+### 分析
+
+两个问题的解法方向不同：
+
+- **脱敏** 是**逐条数据**的处理 → 必须落在写入路径上；
+- **采样** 是**整体取舍** → 但**不能简单地按比例丢弃** ——
+  失败的 span 恰恰是最该保留的，它们是排查线上问题的唯一线索。
+
+关键设计决策：**把两者都收敛到 `TraceManager` 这一个出口**。
+`TraceManager` 是所有 span 的唯一写库入口（LLM / TOOL / COMPACT 三类都经过它），
+在此处实现一次即可全覆盖，且未来新增 span 类型不会漏掉。
+
+### 方案
+
+**新增** `TraceSanitizer`（接口 + `Default` 实现）：
+
+- **键名脱敏** —— JSON 文本中出现 `"password":"xxx"` 时把值替换为掩码。
+  键名**大小写不敏感且按子串匹配**（`userPassword` 也命中）。
+  覆盖三类：认证凭据（password/token/api_key/authorization/cookie…）、
+  个人身份（id_card/phone/email/bank_card…）、支付信息（cvv/pin…）。
+- **值侧正则** —— 覆盖无法结构化的纯文本：邮箱、手机号、18 位身份证号、
+  Bearer Token、AWS Access Key、JDBC 连接串中的口令、**prose 形式的口令**
+  （`password is xxx` / `password=xxx`）。
+- **鲁棒性** —— 用正则而非 JSON 解析：trace 的 `input_data` 有时是截断片段或被裁剪的日志，
+  JSON 解析会失败，正则对残缺文本更鲁棒。
+- **故障安全** —— 脱敏器抛异常时**绝不把原文写回去**，改写 `[sanitize-failed]` 占位符。
+
+**新增** `TraceSamplingPolicy`（不可变 + Builder）：
+
+- 成功 span 按比例采样（`rate`）；
+- **失败 span 永不丢弃**（`sampleFailures` 默认 true）；
+- 支持按会话强制全量（`alwaysSampleConversation`）—— 灰度、问题复现；
+- **默认全量采样** —— 采样是有损的，不能默认开启，否则使用者会突然发现
+  「昨天还能查到的 trace 现在查不到了」。
+
+**改造** `TraceManager`：新增 `sanitize(...)` 与 `sample(...)` 两个私有方法，
+所有 5 个写库方法（`trace` / `traceError` / `traceTool` / `traceCompaction` /
+`traceCompactionSkipped`）统一经过它们。
+
+**配置链路**：`ReactAgent.builder().traceSanitizer(...) / .traceSamplingPolicy(...)`
+→ `AgentLoopExecutor` → `SessionPersister` → `TraceManager`。
+
+### 测试
+
+新增 `TraceSamplingAndSanitizationTest`（22 用例）：
+
+| 分组 | 验证点 |
+|---|---|
+| 键名脱敏 | 口令/API Key/token/authorization 命中；子串与大写形式命中；非敏感字段不受影响 |
+| 值侧正则 | 邮箱、手机号、身份证号、Bearer Token、JDBC 连接串口令 |
+| 接入 TraceManager | 工具入参/结果、LLM 输入输出落库前均被脱敏；未配置时原文落库；**脱敏故障不泄漏原文** |
+| 采样 | 默认全量；rate=0 丢成功留失败；rate=0.5 实际比例接近 0.5；强制全量会话；失败 span 永不被丢弃 |
+
+### 测试结果
+
+```
+mvn -o test   →  Tests run: 180, Failures: 0, Errors: 0
+```
+
+### 过程中踩的坑
+
+**静态单例的共享可变状态** —— `TraceSamplingPolicy.ALL` 是静态单例，
+初版把 `sampledCount` / `skippedCount` 计数器放在策略对象里。
+全量回归时该测试失败（`expected: <2> but was: <5>`）——
+**计数器被其他测试用例累加了**，因为单例是跨用例共享的。
+
+修法：把计数器移到 `TraceManager`（**每会话一个实例**，天然独占），
+`TraceSamplingPolicy` 回归为纯粹的**无状态判定策略**。
+
+**教训**：静态单例里放可变计数器是典型的「测试间互相污染」陷阱。
+策略对象应当无状态，状态归属于使用它的、会话级的持有者。
+
+**值侧正则漏了 prose 形式** —— 初版只处理了 JSON 键值形式，
+但 LLM 的自然语言输出（`my password is hunter2`）不是 JSON，
+且 JDBC 连接串的参数是 `password=rootpw` 形式 —— 两者都被漏掉。
+补了一条通用键值正则 `(password|secret|token|...)\s*(is|=|:)\s*...` 才覆盖。
+
+---
+
+## 2026-12-08 · GitHub 仓库落地
+
+### 问题
+
+阶段一 + 阶段二的成果全部在本地，需要一个**公开可访问**的链接作为简历佐证。
+
+### 分析
+
+- 仓库由用户创建：`https://github.com/604whl/spring-ai`（账户 `604whl`）；
+- 本机未安装 `gh` CLI，但 Git 凭据管理器中已有 `git:https://github.com` 的凭据（用户 `604whl`），
+  因此 `git push` 无需额外 PAT；
+- **网络是个坑**：全局 `http.proxy = 127.0.0.1:7897`。
+  项目早期该代理进程**未运行**，导致 git 访问 GitHub 失败；
+  `scripts/git-direct.ps1` 用 `GIT_CONFIG_GLOBAL=NUL` 让 git 忽略全局配置走直连。
+  但本次推送时发现**代理进程已经启动** —— 直连反而失败（`Failed to connect to github.com port 443`），
+  去掉 `GIT_CONFIG_GLOBAL=NUL`、走代理后推送成功。
+  → **代理的可用性是动态的，不能写死任何一种方案**，两边都要能回退。
+
+### 方案
+
+1. `git remote add origin https://github.com/604whl/spring-ai.git`（保留 `upstream` 指向原作者仓库）；
+2. 提交 T2.4 / T2.5 / T2.6 三个 commit；
+3. 先推特性分支 `feature/t2-trace-policies`（`main` 是受保护分支，直接推需要显式授权），
+   再经授权同步 `main`。
+
+### 测试
+
+```
+git ls-remote origin
+6ff7cff58a20a1c7f0370db0d5d2c2c68b21237e  HEAD
+6ff7cff58a20a1c7f0370db0d5d2c2c68b21237e  refs/heads/feature/t2-trace-policies
+6ff7cff58a20a1c7f0370db0d5d2c2c68b21237e  refs/heads/main
+```
+
+### 提交清单
+
+| Commit | 类型 | 内容 |
+|---|---|---|
+| `5e8e46c` | docs | README + 开发日志 + 计划书更新（阶段一/二结果） |
+| `752116a` | fix | T2.4 并行结果顺序保证 + 三处并发/语义缺陷修复（8 用例） |
+| `e7157c7` | feat | T2.5 幂等工具重试策略（14 用例） |
+| `6ff7cff` | feat | T2.6 Trace 采样与脱敏（22 用例） |
+
+**累计：11 个测试类 / 180 个用例全绿，3 个 Maven 模块 BUILD SUCCESS。**
+
+

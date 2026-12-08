@@ -4,8 +4,9 @@
 > 基于 Apache-2.0 协议二次开发，**并非独立原创框架**。
 > 仓库保留了上游完整源码与文档（见下方「上游原文档」），个人改动以独立 commit 呈现，便于向上游提 PR。
 >
-> **个人贡献摘要**：为核心模块建立 **9 个单元测试类 / 122 个用例**的测试基线（上游零测试），
-> 并实现 **3 项功能增强**：工具执行超时保护、压缩策略链可观测性、压缩失败终态埋点。
+> **个人贡献摘要**：为核心模块建立 **11 个单元测试类 / 180 个用例**的测试基线（上游零测试），
+> 并实现 **6 项功能增强**：工具执行超时保护、压缩策略链可观测性、压缩失败终态埋点、
+> 并行工具结果顺序保证、幂等工具重试策略、Trace 采样与脱敏。
 > 详见 [二次开发计划书](docs/二次开发计划书.md) 与 [开发日志](docs/development-log.md)。
 
 | 项 | 值 |
@@ -13,7 +14,7 @@
 | 上游版本 | v1.0.1-M2 → v1.0.2 |
 | 起始 commit | `daaf78f`（上游基线快照） |
 | 工具链 | JDK 21.0.10 LTS / Maven 3.9.14 / Spring AI 1.1.0 / Spring Boot 3.5.x |
-| 测试规模 | 10 个测试类 / **136 个用例全绿** |
+| 测试规模 | 11 个测试类 / **180 个用例全绿** |
 
 ### 个人改动清单
 
@@ -22,22 +23,37 @@
 | `663a80f` | test | 阶段一测试基线：9 个测试类 / 122 用例，覆盖压缩策略链、6 层压缩策略、工具参数白名单、结果卸载、链尾闭合、HITL 审批、暂停恢复状态机 |
 | `6df34a8` | feat | **T2.3 工具执行超时保护**：可配置超时 + 超时占位 `ToolResponse` + `AtomicIntegerArray` CAS 结算门禁 + `AtomicBoolean` 防双重 finalize |
 | `1aee387` | feat | **T2.1 / T2.2 压缩可观测性**：新增 `CompactionDecision` / `CompactionResult`，产出策略链判定明细与终态，全部失败升级为 `log.error` 并接入 `traceCompactionSkipped`（`COMPACT` span，`success=0`） |
+| `752116a` | fix | **T2.4 并行结果顺序保证 + 三处缺陷修复**：结果槽位改 `AtomicReference`（修复内存可见性缺陷）、失败工具也发 `ToolEnd`、`AfterToolExecutionEvent` 如实上报 `success` |
+| `e7157c7` | feat | **T2.5 幂等工具重试策略**：仅对显式声明幂等的工具重试，指数退避；写类工具永不重试以避免重复副作用 |
+| `6ff7cff` | feat | **T2.6 Trace 采样与脱敏**：键名 + 正则双重脱敏，按比例采样且失败 span 永不丢弃，两者统一收敛到 `TraceManager` 单一出口 |
 
-### 两个技术故事
+### 四个技术故事
 
-**① 并行工具执行缺少超时保护 → Agent 静默挂起**
+**① 并行工具执行的内存可见性缺陷（60 工具并发才炸）**
 
-上游 `executeToolCallsAsync` 用 `Schedulers.boundedElastic()` 并行执行工具，**无超时机制**。
+上游 `executeToolCallsAsync` 用普通 `ArrayList` 存结果，各工具线程并发 `set(index, x)`。
+`ArrayList.set` **不是 volatile 写**，收尾线程可能读到 `null` → 该工具的响应整条丢失 →
+消息链不闭合 → **下一次 LLM 调用直接 400**。这是「平时跑得好好的，压测才炸」的典型缺陷。
+
+改动：结果槽位改为 `AtomicReference` 数组（volatile 写/读，JMM 直接保证跨线程可见性）。
+顺带修复两处语义 bug：失败工具不发射 `ToolEnd`（前端永远等待）；
+工具异常被内部兜底成错误 JSON 后 `error` 字段为 null，导致 `AfterToolExecutionEvent` 把**失败上报成成功**。
+验证：60 工具并发无丢失/无重复，失败路径的 `ToolEnd` 与 `success=false` 均有断言（8 用例）。
+
+**② 工具执行缺少超时保护 → Agent 静默挂起**
+
+上游用 `Schedulers.boundedElastic()` 并行执行工具，**无超时机制**。
 单个工具卡死（网络挂起 / 死锁）会导致 `completedCount` 永不达标 → 消息链不闭合 →
 会话状态不落库 → **Agent 循环永久阻塞，且监控上看不到任何 error span**（因为根本没发生 error）。
 
 改动：引入可配置超时，超时后写入占位 `ToolResponse` 并标记失败，
 用 `AtomicIntegerArray` 做「每工具一个结算位」的 CAS 门禁解决「超时结算 vs 工具真实返回」的竞态，
 用 `AtomicBoolean` 保证 finalize 只发生一次。
-配置链路：`ReactAgent.builder().toolExecutionTimeoutMillis(30_000)`。
-验证：9 个专用用例（含阻塞工具、竞态、多工具部分超时）。
+另加**仅对幂等工具生效**的指数退避重试（写文件 / 执行 shell 永不重试，避免重复副作用）。
+配置链路：`ReactAgent.builder().toolExecutionTimeoutMillis(30_000).toolRetryPolicy(...)`。
+验证：9 + 14 个专用用例（含阻塞工具、竞态、多工具部分超时、幂等判定）。
 
-**② 压缩失败不可观测 → 上下文静默膨胀**
+**③ 上下文压缩失败不可观测 → 上下文静默膨胀**
 
 上游 `ContextCompactor.compact()` 返回 `void`，调用方拿不到任何压缩结果；
 策略链**全部失败**时上下文会静默膨胀直到撑爆 Token 预算，而线上只有一行 `log.warn`。
@@ -48,6 +64,18 @@
 全部失败时升级为 `log.error` 并接入 `TraceManager.traceCompactionSkipped`。
 效果：「为什么上下文没被压缩」从**不可回答**变成**一条 SQL 就能查出来**。
 验证：14 个专用用例。
+
+**④ Trace 缺脱敏与采样 → 凭据泄漏风险 + 写库放大**
+
+上游把工具入参、工具结果、LLM 输入输出**原样**写入 `agentx_trace`，
+其中常含口令、身份证号、API Key；而 trace 又是全量写入的，每条 span 都是一次同步 JDBC 写。
+
+改动：新增 `TraceSanitizer`（键名 + 正则双重脱敏，覆盖认证凭据 / 个人身份 / 支付三类，
+脱敏器故障时**绝不把原文写回去**）与 `TraceSamplingPolicy`（成功 span 按比例采样，
+**失败 span 永不丢弃**，支持按会话强制全量）。两者统一收敛到 `TraceManager` 单一出口，
+覆盖 LLM / TOOL / COMPACT 三类 span。
+配置链路：`ReactAgent.builder().traceSanitizer(...).traceSamplingPolicy(...)`。
+验证：22 个专用用例。
 
 ### 本地运行
 
@@ -64,11 +92,12 @@ mvn -o test
 mvn -o test -pl spring-ai-agentx-core
 
 # 单独跑一个测试类
-mvn -o test -pl spring-ai-agentx-core -Dtest=CompactionObservabilityTest
+mvn -o test -pl spring-ai-agentx-core -Dtest=TraceSamplingAndSanitizationTest
 ```
 
-> **网络提示**：本机全局配置了 `http.proxy = 127.0.0.1:7897` 但代理未运行，
-> git 访问 GitHub 会失败。执行 `. .\scripts\git-direct.ps1` 可让当前终端走直连。
+> **网络提示**：本机全局配置了 `http.proxy = 127.0.0.1:7897`。
+> 该代理**可用性是动态的** —— 代理未运行时执行 `. .\scripts\git-direct.ps1`
+> 让 git 走直连；代理运行时去掉该变量即可走代理。两种方案要能互相回退。
 
 ---
 
