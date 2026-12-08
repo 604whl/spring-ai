@@ -97,21 +97,105 @@ public class LocalExecutionBackend implements SandboxBackend, ExecutionBackend {
             ProcessBuilder pb = createProcessBuilder(command);
             Process process = pb.start();
 
-            String stdout = drain(process.getInputStream());
-            String stderr = drain(process.getErrorStream());
+            // stdout / stderr 必须并发读取：进程输出管道缓冲区满时进程会阻塞写，
+            // 若在 waitFor 之前同步 drain，卡住的命令永远不会返回 —— 超时保护形同虚设。
+            StringBuilder stdoutBuf = new StringBuilder();
+            StringBuilder stderrBuf = new StringBuilder();
+            Thread outReader = drainAsync(process.getInputStream(), stdoutBuf);
+            Thread errReader = drainAsync(process.getErrorStream(), stderrBuf);
 
             boolean finished = process.waitFor(timeout, TimeUnit.MILLISECONDS);
             if (!finished) {
-                process.destroyForcibly();
-                return new ShellSessionManager.CommandResult(-1, stdout, "命令超时 (" + timeout + "ms)", workingDirectory);
+                destroyProcessTree(process);
+                // 强杀后管道关闭，读线程自然结束；短暂 join 回收，避免线程泄漏
+                joinQuietly(outReader, 500L);
+                joinQuietly(errReader, 500L);
+                return new ShellSessionManager.CommandResult(-1, stdoutBuf.toString(),
+                        "命令超时 (" + timeout + "ms)", workingDirectory);
             }
+            joinQuietly(outReader, 2_000L);
+            joinQuietly(errReader, 2_000L);
             int exitCode = process.exitValue();
-            return new ShellSessionManager.CommandResult(exitCode, stdout, stderr, workingDirectory);
+            return new ShellSessionManager.CommandResult(exitCode, stdoutBuf.toString(),
+                    stderrBuf.toString(), workingDirectory);
         } catch (IOException e) {
             return new ShellSessionManager.CommandResult(-1, "", "IO Error: " + e.getMessage(), workingDirectory);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return new ShellSessionManager.CommandResult(-1, "", "Interrupted", workingDirectory);
+        }
+    }
+
+    /**
+     * 彻底终止进程树。
+     *
+     * <p>{@link Process#destroyForcibly()} 只杀直接子进程（cmd.exe / sh），
+     * 它拉起的孙进程（ping / sleep / npm 等）会继续存活并<b>继续持有工作目录句柄</b>，
+     * 导致沙箱工作区无法被删除、文件句柄泄漏。</p>
+     *
+     * <p>这里先尝试用 {@code taskkill /T /F}（Windows）整树强杀，
+     * 失败再退回 {@code destroyForcibly()}。</p>
+     */
+    private static void destroyProcessTree(Process process) {
+        if (process == null) {
+            return;
+        }
+        boolean windows = System.getProperty("os.name").toLowerCase().contains("win");
+        if (windows) {
+            try {
+                long pid = process.pid();
+                Process killer = new ProcessBuilder("taskkill", "/PID", String.valueOf(pid),
+                        "/T", "/F").redirectErrorStream(true).start();
+                killer.waitFor(5, TimeUnit.SECONDS);
+            } catch (Exception ignored) {
+                // 退回 destroyForcibly
+            }
+        }
+        process.destroyForcibly();
+        try {
+            process.waitFor(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * 启动后台读取线程消费进程输出流。
+     */
+    private static Thread drainAsync(InputStream is, StringBuilder target) {
+        Thread thread = new Thread(() -> {
+            byte[] buf = new byte[8192];
+            try {
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    synchronized (target) {
+                        target.append(new String(buf, 0, n, StandardCharsets.UTF_8));
+                        if (target.length() > 2_000_000) {
+                            target.setLength(2_000_000);
+                            target.append("\n... (truncated at 2MB)");
+                        }
+                    }
+                }
+            } catch (IOException ignored) {
+                // 进程被强杀时管道读会抛异常，属正常收尾路径
+            }
+        }, "sandbox-output-drainer");
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
+    }
+
+    /**
+     * 等待读线程结束（带上限，不无限等待）。
+     */
+    private static void joinQuietly(Thread thread, long timeoutMs) {
+        if (thread == null) {
+            return;
+        }
+        try {
+            thread.join(timeoutMs);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -126,20 +210,6 @@ public class LocalExecutionBackend implements SandboxBackend, ExecutionBackend {
         pb.directory(workspaceDir.toFile());
         pb.redirectErrorStream(false);
         return pb;
-    }
-
-    private static String drain(InputStream is) throws IOException {
-        byte[] buf = new byte[8192];
-        StringBuilder sb = new StringBuilder();
-        int n;
-        while ((n = is.read(buf)) != -1) {
-            sb.append(new String(buf, 0, n, StandardCharsets.UTF_8));
-        }
-        if (sb.length() > 2_000_000) {
-            sb.setLength(2_000_000);
-            sb.append("\n... (truncated at 2MB)");
-        }
-        return sb.toString();
     }
 
     @Override
