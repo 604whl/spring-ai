@@ -722,3 +722,161 @@ git ls-remote origin
 **累计：11 个测试类 / 180 个用例全绿，3 个 Maven 模块 BUILD SUCCESS。**
 
 
+
+---
+
+## 2026-12-08 · T3.2 沙箱本地模式验证（发现并修复 2 个真实缺陷）
+
+### 问题
+
+沙箱是 Agent 框架里最容易被「看起来能跑」掩盖的一环：Docker 不可用时框架会静默退化为宿主机执行（fail-open），
+开发者以为「工具在沙箱里跑」，实际命令已经落在宿主机上。
+上游的 `samples/v1_1/SandboxTest` 是一个**需要真实 LLM Key 的 Demo**（不是 JUnit 测试），
+无法作为回归基线 —— 需要一个不依赖 Docker、不依赖 LLM Key 的验证层。
+
+### 分析
+
+拆解沙箱链路后发现三层各自都可能失效，且**三层都缺少断言**：
+
+1. **后端层**（`LocalExecutionBackend`）：路径越界拦截、命令工作目录、超时保护；
+2. **工具层**（`FileSystemTools` / `BashTool` / `GrepTool`）：能否识别 `ToolContext` 里的
+   `ExecutionBackend` 并真正走后端；
+3. **生命周期层**（`SandboxManager` / `SandboxHook`）：acquire / release 配对，
+   以及严格模式（fail-closed）与默认模式（fail-open）的语义分叉。
+
+写完测试一跑，**16 个用例里挂了 2 个 —— 且都不是测试写错，而是代码有真缺陷**。
+
+### 方案
+
+**缺陷一：`LocalExecutionBackend.executeCommand` 的超时保护完全失效。**
+
+原实现是「先同步读完 stdout/stderr，再 `waitFor(timeout)`」：
+
+```java
+String stdout = drain(process.getInputStream());   // ← 阻塞直到进程结束
+String stderr = drain(process.getErrorStream());
+boolean finished = process.waitFor(timeout, TimeUnit.MILLISECONDS);
+```
+
+`drain` 会一直读到流结束。命令卡死时，进程永远不退出 → `drain` 永远不返回 →
+**`waitFor` 根本没机会执行** → 超时参数形同虚设，调用方永久阻塞。
+
+修法：**stdout / stderr 必须并发读取**。改为后台读线程消费管道，主线程只管 `waitFor(timeout)`，
+超时后强杀进程树。这样管道缓冲区满时不会阻塞写，`waitFor` 也能如期返回。
+
+**缺陷二：超时后只杀直接子进程，孙进程泄漏并占用工作目录句柄。**
+
+`process.destroyForcibly()` 只终止 `cmd.exe` / `sh` 本身，
+它拉起的孙进程（`ping` / `sleep` / `npm`）继续存活 ——
+在 Windows 上表现为**工作目录被占用无法删除**（测试报 `FileSystemException: 另一个程序正在使用此文件`），
+在生产上就是**沙箱工作区句柄泄漏**。
+
+修法：新增 `destroyProcessTree()`，Windows 下先 `taskkill /PID <pid> /T /F` 整树强杀，
+失败再退回 `destroyForcibly()`。
+
+### 测试
+
+新增 `spring-ai-agentx-core/src/test/java/com/agentx/ai/core/sandbox/SandboxLocalBackendTest.java`（16 用例）：
+
+| 分组 | 验证点 |
+|---|---|
+| 后端基本语义 | 声明沙箱 / 工作目录为 workspace / 文件读写往返 / 嵌套目录自动创建 |
+| 隔离 | 绝对路径越界被拒且文件未创建 / `..` 相对路径逃逸被拒 |
+| 目录与检索 | `listFiles` 标记子目录 / `globFiles` 模式匹配 / `grep` 命中与不命中 |
+| 命令执行 | 命令确实在 workspace 内执行（输出含 workspace 路径）/ 超时返回 -1 且耗时贴近阈值 |
+| 工具联动 | `FileSystemTools` 走后端 → 文件落在 workspace；无后端 → 回落宿主路径 |
+| 生命周期 | `acquire` / `release` 闭环；`SandboxHook` BeforeCall 注入、AfterCall 清空，恰好一次 |
+| 语义分叉 | 严格模式失败 → `sandboxFailed=true` 且不注入真实后端（fail-closed）；默认模式 → 允许宿主降级 |
+
+```
+mvn -o -pl spring-ai-agentx-core test -Dtest=SandboxLocalBackendTest
+→ Tests run: 16, Failures: 0, Errors: 0
+```
+
+**修复后单测耗时从 30.5s 降到 1.9s** —— 这本身就是缺陷一的直接证据：
+原实现的「超时」路径根本没有真正走过超时。
+
+### 过程中踩的坑
+
+**Spring AI 要求 `ToolContext` 的 map 非空** —— 测「无后端回落宿主路径」时传了 `new ToolContext(Map.of())`，
+直接抛 `IllegalArgumentException: ToolContext is required by the method as an argument`。
+反编译 `MethodToolCallback.validateToolContextSupport` 确认：只要方法签名里有 `ToolContext` 参数，
+context map 为空就拒绝执行。改传一个无关键（`userId`）即可。
+
+**宿主回退用例会污染工作区** —— 初版让回落用例把文件写到相对路径，
+结果文件真的落在了 `spring-ai-agentx-core/` 模块目录下（进 git 仓库了）。
+改为写 `@TempDir` 下的绝对路径。
+
+---
+
+## 2026-12-08 · T3.3 端到端集成测试（压缩 → 暂停 → 恢复 → 子 Agent 委派）
+
+### 问题
+
+压缩、暂停恢复、子 Agent 委派三条链路此前**各有独立单测**，但**组合起来**时的相互作用从未被验证过。
+而真实故障恰恰出在组合处：
+
+- 压缩改写了消息链后，暂停快照里的消息还能对上吗？
+- 恢复时 `PendingToolCall` 的 id 还能对上工具响应吗？
+- 子 Agent 挂起时，主 Agent 快照里的 `children` 是否齐全？
+
+### 分析
+
+关键约束：**不能依赖真实 LLM Key**，否则这条回归链路无法进 CI。
+
+解法是引入一个**脚本化桩模型**（`ScriptedChatModel`）：按预置队列逐轮返回
+「纯文本」或「工具调用」两种形态的响应。它实现 `ChatModel`（含默认 `stream` 实现），
+因此**主 ReAct 循环**与**压缩摘要调用**（`LlmSummarizer` 走 `StreamingChatModel` 路径）
+都能走通 —— 走的是真实的 `ChatClient → Advisor 链 → ReAct 循环 → 工具执行 → 快照 → 恢复` 全路径，
+只是把最外层的网络调用换成了确定性的脚本。
+
+### 方案
+
+新增 `spring-ai-agentx-core/src/test/java/com/agentx/ai/core/agent/internal/AgentEndToEndIntegrationTest.java`（5 用例）：
+
+| 用例 | 链路 | 关键断言 |
+|---|---|---|
+| `e2e_compression_historyToolSegmentCompressed` | 压缩 | 16 条历史工具消息被 L1 压成摘要；判定结果为 `TRIGGERED`；原文已 offload 可回溯 |
+| `e2e_pauseThenResume_closesMessageChain` | 暂停 → 恢复 | 返回 `Paused` 且 reason=`HITL_TOOL_REQUEST`；快照末尾是带 `tool_calls` 的 assistant 消息；暂停时工具**未**执行；批准后工具真实执行一次并闭合消息链 |
+| `e2e_pauseRejected_toolNotExecuted` | 暂停 → 拒绝 | 工具执行次数为 0 |
+| `e2e_subAgentDelegation_resultFedBackToMaster` | 子 Agent | 主模型 2 轮 / 子模型 2 轮；子 Agent 自己的工具被调用；子 Agent 输出透传回主 Agent |
+| `e2e_toolFailure_stillProducesToolResponse` | 工具失败 | 失败工具仍产出响应，Agent 继续下一轮并完成 |
+
+### 测试
+
+```
+mvn -o -pl spring-ai-agentx-core test -Dtest=AgentEndToEndIntegrationTest
+→ Tests run: 5, Failures: 0, Errors: 0
+
+mvn -o -pl spring-ai-agentx-core test
+→ Tests run: 201, Failures: 0, Errors: 0   （原 180 + 新增 21）
+```
+
+### 过程中踩的坑
+
+**子 Agent 的文本会透传并计入主 Agent 的最终答案** —— 初版断言最终答案严格等于
+「子 Agent 已完成，结果是 4」，实际拿到的是「子 Agent 的答案是 4子 Agent 已完成，结果是 4」。
+
+这是**框架的既定设计**而非缺陷：子 Agent 的 `Text` 事件被打上 `source` 标签转发到父 Sink，
+前端需要看到子 Agent 的实时输出；但在非流式的 `callForResult` 路径下，
+这些文本会与主 Agent 的最终文本一起被聚合。断言改为「包含」语义。
+
+**子 Agent 的工具不是被主 Agent 调用的** —— 误把子 Agent 自己的工具 `worker`
+当成了委派入口。真正的委派工具是 `call_worker`（`SubAgentTool.create` 按
+`"call_" + agentName` 命名）。补上子模型自身的工具调用轮，让链路更完整。
+
+---
+
+## 2026-12-08 · 阶段三收口
+
+| 项 | 结果 |
+|---|---|
+| T3.2 沙箱本地模式验证 | ✅ 16 用例，并修复 2 个真实缺陷（超时保护失效、进程树泄漏） |
+| T3.3 端到端集成测试 | ✅ 5 用例（压缩 → 暂停 → 恢复 → 子 Agent 委派），不依赖 LLM Key |
+| 全量回归 | ✅ **13 个测试类 / 201 个用例全绿** |
+
+**T3.1（跑通 samples 关键场景）** 仍待补 —— 该项的 5 个场景
+（`CompressionLayerTest` / `InterruptResumeSessionTest` / `SubAgentSessionTest` /
+`MemoryTest` / `TraceAuditTest`）**全部需要真实 LLM Key 与 MySQL / PgVector**，
+且它们位于 `samples/src/main`（是可运行 Demo 而非 JUnit 测试），不进入 `mvn test` 回归链路。
+本阶段用 T3.3 的桩模型链路补上了「不依赖 Key 的等价验证能力」。
